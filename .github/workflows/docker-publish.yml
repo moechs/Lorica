@@ -248,8 +248,8 @@ jobs:
           outputs: 'type=image,name=${{ steps.names.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true'
           provenance: false
           sbom: false
-          cache-from: 'type=gha,scope=${{ steps.names.outputs.repository_name }}-${{ matrix.arch }}'
-          cache-to: 'type=gha,mode=max,scope=${{ steps.names.outputs.repository_name }}-${{ matrix.arch }}'
+          #cache-from: 'type=gha,scope=${{ steps.names.outputs.repository_name }}-${{ matrix.arch }}'
+          #cache-to: 'type=gha,mode=max,scope=${{ steps.names.outputs.repository_name }}-${{ matrix.arch }}'
 
       - name: Export digest
         env:
