@@ -1,0 +1,106 @@
+name: Sync Upstream Release
+
+on:
+  schedule:
+    - cron: '26 20 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Force build a specific upstream tag, e.g. 1.2.3 or v1.2.3. Leave empty to auto-detect.'
+        required: false
+        type: string
+      update_latest:
+        description: 'Also update latest and major.minor tags (only for a forced tag; auto-detected releases always update them)'
+        required: false
+        type: boolean
+        default: false
+      overwrite:
+        description: 'Allow overwriting this version if it already exists on Docker Hub'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Rwx-G/Lorica
+
+jobs:
+  detect:
+    name: Detect new upstream release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      has_new: ${{ steps.detect.outputs.has_new }}
+      tag: ${{ steps.detect.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare upstream tags with built tags
+        id: detect
+        shell: bash
+        env:
+          FORCE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          semver='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          semver_sort() { sed 's/-/~/' | LC_ALL=C sort -V -u | sed 's/~/-/'; }
+          list_tags() {
+            git ls-remote --tags "$1" \
+              | grep -v '\^{}' \
+              | sed 's#.*refs/tags/##' \
+              | grep -E "$semver" || true
+          }
+
+          list_tags "https://github.com/${UPSTREAM_REPO}.git" | semver_sort > /tmp/upstream-semver
+
+          if [[ -n "${FORCE_TAG:-}" ]]; then
+            FORCE_TAG="v${FORCE_TAG#v}"
+            grep -qxF "$FORCE_TAG" /tmp/upstream-semver \
+              || { echo "::error::$FORCE_TAG is not a semver tag of upstream" >&2; exit 1; }
+            { echo "has_new=true"; echo "tag=$FORCE_TAG"; } >> "$GITHUB_OUTPUT"
+            echo "Forced build: $FORCE_TAG"
+            exit 0
+          fi
+
+          baseline="$(list_tags origin | semver_sort | tail -1)"
+          if [[ -z "$baseline" ]]; then
+            echo "::error::no semver marker tag in this repo. Create one for the upstream version you already built, e.g.: git tag v1.0.0 && git push origin v1.0.0" >&2
+            exit 1
+          fi
+
+          mapfile -t new_tags < <(
+            { printf '%s\n' "$baseline"; cat /tmp/upstream-semver; } \
+              | semver_sort \
+              | awk -v b="$baseline" '$0 == b { seen = 1; next } seen { print }'
+          )
+
+          if [[ ${#new_tags[@]} -eq 0 ]]; then
+            echo "has_new=false" >> "$GITHUB_OUTPUT"
+            echo "No upstream release newer than $baseline."
+            exit 0
+          fi
+
+          latest="${new_tags[-1]}"
+          { echo "has_new=true"; echo "tag=$latest"; } >> "$GITHUB_OUTPUT"
+          echo "New releases since $baseline: ${new_tags[*]}"
+          echo "Building latest: $latest"
+
+  build:
+    name: Build & push ${{ needs.detect.outputs.tag }}
+    needs: detect
+    if: needs.detect.outputs.has_new == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      tag: ${{ needs.detect.outputs.tag }}
+      update_latest: ${{ github.event_name == 'schedule' || inputs.update_latest == true }}
+      overwrite: ${{ inputs.overwrite == true }}
+    secrets: inherit

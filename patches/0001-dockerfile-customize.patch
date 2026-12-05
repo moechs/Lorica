@@ -1,0 +1,31 @@
+diff --git a/Dockerfile b/Dockerfile
+index 01e268b..b7b4a99 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -77,6 +77,13 @@ ENV SKIP_FRONTEND_BUILD=1
+ 
+ RUN cargo build --release --bin lorica --bin lorica-mcp
+ 
++# ---- custom: file capability set in builder ----
++RUN apt-get update \
++    && apt-get install -y --no-install-recommends libcap2-bin \
++    && setcap 'cap_net_bind_service=+ep' /app/target/release/lorica \
++    && getcap /app/target/release/lorica
++# ---- end custom ----
++
+ # Stage 3: Minimal runtime image
+ FROM debian:bookworm-slim
+ RUN apt-get update && \
+@@ -89,6 +96,12 @@ RUN apt-get update && \
+ COPY --from=builder /app/target/release/lorica /usr/bin/lorica
+ COPY --from=builder /app/target/release/lorica-mcp /usr/bin/lorica-mcp
+ 
++# ---- custom: fixed uid/gid ----
++RUN groupmod --gid 1000 lorica \
++    && usermod --uid 1000 --gid 1000 lorica \
++    && chown 1000:1000 /var/lib/lorica
++# ---- end custom ----
++
+ USER lorica
+ VOLUME /var/lib/lorica
+ 
