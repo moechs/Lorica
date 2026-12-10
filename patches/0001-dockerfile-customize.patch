@@ -1,8 +1,8 @@
 diff --git a/Dockerfile b/Dockerfile
-index 01e268b..b7b4a99 100644
+index 643d393..5bbcd4e 100644
 --- a/Dockerfile
 +++ b/Dockerfile
-@@ -77,6 +77,13 @@ ENV SKIP_FRONTEND_BUILD=1
+@@ -80,6 +80,13 @@ ENV SKIP_FRONTEND_BUILD=1
  
  RUN cargo build --release --bin lorica --bin lorica-mcp
  
@@ -16,7 +16,7 @@ index 01e268b..b7b4a99 100644
  # Stage 3: Minimal runtime image
  FROM debian:bookworm-slim
  RUN apt-get update && \
-@@ -89,6 +96,12 @@ RUN apt-get update && \
+@@ -92,6 +99,12 @@ RUN apt-get update && \
  COPY --from=builder /app/target/release/lorica /usr/bin/lorica
  COPY --from=builder /app/target/release/lorica-mcp /usr/bin/lorica-mcp
  

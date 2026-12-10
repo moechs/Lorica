@@ -15,11 +15,14 @@
 # Stage 1: Build frontend
 FROM node:22-slim AS frontend
 WORKDIR /app/lorica-dashboard/frontend
-# pnpm and its lock file only, with no fallback: package-lock.json
-# resolves without the security overrides in pnpm-workspace.yaml, and a
-# silent fallback to it shipped exactly what they exist to keep out.
+# pnpm and its lock file only, with no fallback: npm would resolve
+# without the security overrides in pnpm-workspace.yaml, and a silent
+# fallback to it once shipped exactly what they exist to keep out.
+# pnpm itself comes from Node's corepack, at the version and tarball hash
+# package.json's `packageManager` pins.
 COPY lorica-dashboard/frontend/package.json lorica-dashboard/frontend/pnpm-lock.yaml lorica-dashboard/frontend/pnpm-workspace.yaml ./
-RUN npm i -g pnpm@10 && pnpm install --frozen-lockfile
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable pnpm && pnpm install --frozen-lockfile
 COPY lorica-dashboard/frontend/ ./
 RUN pnpm run build
 
@@ -77,6 +80,13 @@ ENV SKIP_FRONTEND_BUILD=1
 
 RUN cargo build --release --bin lorica --bin lorica-mcp
 
+# ---- custom: file capability set in builder ----
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libcap2-bin \
+    && setcap 'cap_net_bind_service=+ep' /app/target/release/lorica \
+    && getcap /app/target/release/lorica
+# ---- end custom ----
+
 # Stage 3: Minimal runtime image
 FROM debian:bookworm-slim
 RUN apt-get update && \
@@ -89,14 +99,10 @@ RUN apt-get update && \
 COPY --from=builder /app/target/release/lorica /usr/bin/lorica
 COPY --from=builder /app/target/release/lorica-mcp /usr/bin/lorica-mcp
 
-# ---- custom: fixed uid/gid and file capability ----
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libcap2-bin \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupmod --gid 1000 lorica \
+# ---- custom: fixed uid/gid ----
+RUN groupmod --gid 1000 lorica \
     && usermod --uid 1000 --gid 1000 lorica \
-    && chown -R 1000:1000 /var/lib/lorica \
-    && setcap 'cap_net_bind_service=+ep' /usr/bin/lorica
+    && chown 1000:1000 /var/lib/lorica
 # ---- end custom ----
 
 USER lorica
