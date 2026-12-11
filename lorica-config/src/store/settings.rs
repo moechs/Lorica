@@ -89,6 +89,14 @@ impl ConfigStore {
                 "ip_blocklist_enabled" => {
                     settings.ip_blocklist_enabled = value == "true" || value == "1";
                 }
+                "ip_blocklist_url" => settings.ip_blocklist_url = value,
+                "ip_blocklist_refresh_interval_s" => {
+                    settings.ip_blocklist_refresh_interval_s = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored ip_blocklist_refresh_interval_s {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
                 "max_global_connections" => {
                     settings.max_global_connections = value.parse().map_err(|e| {
                         ConfigError::Corrupt(format!(
@@ -513,6 +521,14 @@ impl ConfigStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('ip_blocklist_enabled', ?1)",
             params![settings.ip_blocklist_enabled.to_string()],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('ip_blocklist_url', ?1)",
+            params![settings.ip_blocklist_url],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('ip_blocklist_refresh_interval_s', ?1)",
+            params![settings.ip_blocklist_refresh_interval_s.to_string()],
         )?;
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('max_global_connections', ?1)",
@@ -1109,5 +1125,64 @@ mod stream_settings_tests {
                 "{key}: {err}"
             );
         }
+    }
+}
+#[cfg(test)]
+mod blocklist_settings_tests {
+    use super::*;
+
+    #[test]
+    fn the_blocklist_source_settings_read_as_their_defaults_until_written_then_round_trip() {
+        let store = ConfigStore::open_in_memory().expect("in-memory store");
+        let settings = store.get_global_settings().expect("settings");
+        assert!(
+            settings.ip_blocklist_url.is_empty(),
+            "empty = built-in feed"
+        );
+        assert_eq!(
+            settings.ip_blocklist_refresh_interval_s,
+            GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
+        );
+
+        let mut updated = settings;
+        updated.ip_blocklist_url = "http://mirror.internal/blocklist.txt".to_string();
+        updated.ip_blocklist_refresh_interval_s = 3600;
+        store.update_global_settings(&updated).expect("write");
+
+        let fetched = store.get_global_settings().expect("settings");
+        assert_eq!(
+            fetched.ip_blocklist_url,
+            "http://mirror.internal/blocklist.txt"
+        );
+        assert_eq!(fetched.ip_blocklist_refresh_interval_s, 3600);
+
+        // Emptying the URL is the reset-to-built-in form, and survives.
+        let mut reset = fetched;
+        reset.ip_blocklist_url = String::new();
+        store.update_global_settings(&reset).expect("write");
+        assert!(store
+            .get_global_settings()
+            .expect("settings")
+            .ip_blocklist_url
+            .is_empty());
+    }
+
+    #[test]
+    fn a_stored_blocklist_interval_that_is_not_a_number_is_reported_as_corrupt() {
+        let store = ConfigStore::open_in_memory().expect("in-memory store");
+        store
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO global_settings (key, value) \
+                 VALUES ('ip_blocklist_refresh_interval_s', 'soon')",
+                [],
+            )
+            .expect("row");
+        let err = store.get_global_settings().expect_err("corrupt interval");
+        assert!(
+            matches!(&err, ConfigError::Corrupt(message)
+                if message.contains("ip_blocklist_refresh_interval_s")),
+            "{err}"
+        );
     }
 }

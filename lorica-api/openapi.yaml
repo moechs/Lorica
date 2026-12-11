@@ -3337,19 +3337,36 @@ paths:
                 properties:
                   data:
                     type: object
+                    required: [enabled, ip_count, source, is_custom, refresh_interval_s]
                     properties:
                       enabled:
                         type: boolean
+                      ip_count:
+                        type: integer
+                      source:
+                        type: string
+                        description: The effective fetch source (built-in feed or custom URL).
+                      is_custom:
+                        type: boolean
+                        description: Whether the source is operator-configured.
+                      refresh_interval_s:
+                        type: integer
+                        description: The refetch interval in seconds.
         "401":
           $ref: "#/components/responses/Unauthorized"
     put:
       tags: [WAF]
-      summary: Toggle blocklist on/off
+      summary: Configure the blocklist (enable, source, refresh interval)
       description: >
-        Turning it on fetches the list into this process before answering,
-        so `ip_count` is what is enforced; a failed fetch leaves it on and
-        empty and says why in `load_error`. Every worker and a follower
-        fetch their own copy when the configuration reload reaches them.
+        Turning it on, or moving the source while it is on, fetches the
+        list into this process before answering, so `ip_count` is what
+        is enforced; a failed fetch keeps the previous list and says why
+        in `load_error`. Every worker and a follower fetch their own copy
+        when the configuration reload reaches them. `source_url` absent
+        leaves the stored source alone, the empty string resets to the
+        built-in Data-Shield feed; a custom URL must be http(s), carry
+        no userinfo, and fit 2048 bytes. `refresh_interval_s` is bounded
+        300..=604800 (default 21600).
       security:
         - sessionCookie: []
       requestBody:
@@ -3358,12 +3375,25 @@ paths:
           application/json:
             schema:
               type: object
+              required: [enabled]
               properties:
                 enabled:
                   type: boolean
+                source_url:
+                  type: string
+                  format: uri
+                  maxLength: 2048
+                  description: >-
+                    Custom fetch source; empty resets to the built-in feed.
+                    A non-empty value must be an http(s) URI without userinfo.
+                refresh_interval_s:
+                  type: integer
+                  minimum: 300
+                  maximum: 604800
+                  description: Refetch interval in seconds.
       responses:
         "200":
-          description: Blocklist toggled
+          description: Blocklist configured
           content:
             application/json:
               schema:
@@ -3371,15 +3401,27 @@ paths:
                 properties:
                   data:
                     type: object
-                    required: [enabled, ip_count]
+                    required: [enabled, ip_count, source, is_custom, refresh_interval_s]
                     properties:
                       enabled:
                         type: boolean
                       ip_count:
                         type: integer
+                      source:
+                        type: string
+                      is_custom:
+                        type: boolean
+                      refresh_interval_s:
+                        type: integer
                       load_error:
                         type: string
-                        description: Why the list could not be fetched, when it was turned on.
+                        description: Why the list could not be fetched, when it was turned on or its source moved.
+        "400":
+          description: A source URL or interval the validator refuses; nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -3409,6 +3451,9 @@ paths:
                         type: integer
                       source:
                         type: string
+                        description: The effective fetch source the reload used.
+                      is_custom:
+                        type: boolean
         "401":
           $ref: "#/components/responses/Unauthorized"
         "429":

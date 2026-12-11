@@ -162,7 +162,16 @@ describe('Overview getting-started guide', () => {
     vi.spyOn(api, 'listRoutes').mockResolvedValue({
       data: { routes: [{ id: 'r1', waf_enabled: false, rate_limit_rps: null }] },
     } as never);
-    vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: { enabled: false, ip_count: 0, source: '' } });
+    vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({
+      data: {
+        enabled: false,
+        ip_count: 0,
+        source:
+          'https://raw.githubusercontent.com/duggytuxy/Data-Shield_IPv4_Blocklist/refs/heads/main/prod_data-shield_ipv4_blocklist.txt',
+        is_custom: false,
+        refresh_interval_s: 21600,
+      },
+    });
     render(Overview);
 
     await waitFor(() => expect(screen.getByText('Enable WAF protection')).toBeInTheDocument());
@@ -175,7 +184,9 @@ describe('Overview getting-started guide', () => {
     vi.spyOn(api, 'listRoutes').mockResolvedValue({
       data: { routes: [{ id: 'r1', waf_enabled: true, rate_limit_rps: 50 }] },
     } as never);
-    vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: { enabled: true, ip_count: 1234, source: 'x' } });
+    vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({
+      data: { enabled: true, ip_count: 1234, source: 'x', is_custom: true, refresh_interval_s: 21600 },
+    });
     render(Overview);
 
     await waitFor(() => expect(stepDone('Enable WAF protection')).toBe(true));

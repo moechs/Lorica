@@ -1664,6 +1664,78 @@ PY
     BL_OFF=$(api_put "/api/v1/waf/blocklist" '{"enabled": false}')
     assert_json "$BL_OFF" ".data.enabled" "false" "WAF blocklist toggled off"
 
+    # Custom blocklist source: serve a six-entry list (IPv4, IPv6 and
+    # an IPv4-mapped entry) from this runner over the suite's network
+    # and point the blocklist at it. A real fetch, no external access
+    # needed; the built-in feed's reachability stays excused above.
+    BL_RUNNER_IP=$(python3 -c 'import socket; print(socket.gethostbyname(socket.gethostname()))' 2>/dev/null || true)
+    [ -n "$BL_RUNNER_IP" ] || BL_RUNNER_IP=$(hostname -i 2>/dev/null | awk '{print $1}')
+    BL_DIR=$(mktemp -d)
+    printf '192.0.2.10\n192.0.2.11\n# comment\n192.0.2.12\n192.0.2.14\n2001:db8::10\n::ffff:192.0.2.13\n' > "$BL_DIR/list.txt"
+    # The fixture serves the temp dir directly and keeps its log and
+    # pid there, where the test can read them. -u keeps the "port N"
+    # startup line in the log despite redirection; the port below is
+    # read from that line.
+    nohup python3 -u -m http.server 0 --bind 0.0.0.0 --directory "$BL_DIR" \
+        > "$BL_DIR/server.log" 2>&1 &
+    echo $! > "$BL_DIR/server.pid"
+    BL_PORT=""
+    for _ in $(seq 1 25); do
+        BL_PORT=$(sed -n 's/.*port \([0-9][0-9]*\).*/\1/p' "$BL_DIR/server.log" 2>/dev/null | head -1)
+        [ -n "$BL_PORT" ] && break
+        sleep 0.2
+    done
+    if [ -n "$BL_PORT" ] && [ -n "$BL_RUNNER_IP" ]; then
+        BL_SRC="http://$BL_RUNNER_IP:$BL_PORT/list.txt"
+        BL_CUSTOM=$(api_put "/api/v1/waf/blocklist" "{\"enabled\": true, \"source_url\": \"$BL_SRC\", \"refresh_interval_s\": 3600}")
+        assert_json "$BL_CUSTOM" ".data.ip_count" "6" "WAF blocklist fetched a custom source (4 IPv4 + 1 IPv6 + 1 mapped)"
+        assert_json "$BL_CUSTOM" ".data.is_custom" "true" "WAF blocklist reports the custom source"
+        assert_json "$BL_CUSTOM" ".data.source" "$BL_SRC" "WAF blocklist echoes the effective source"
+        BL_STATUS=$(api_get "/api/v1/waf/blocklist")
+        assert_json "$BL_STATUS" ".data.refresh_interval_s" "3600" "WAF blocklist status carries the interval"
+        assert_json "$BL_STATUS" ".data.is_custom" "true" "WAF blocklist status reports the custom source"
+
+        # The same URL now answers with no valid IP line. A reload
+        # fetches it (saving the unchanged URL would not), refuses the
+        # empty parse with 502, and keeps the previous list enforced.
+        printf '<html><body>not a list</body></html>\n' > "$BL_DIR/list.txt"
+        assert_status POST "$API/api/v1/waf/blocklist/reload" "502" "WAF blocklist reload refuses an empty parse"
+        BL_EMPTY=$(api_post "/api/v1/waf/blocklist/reload" "")
+        if echo "$BL_EMPTY" | jq -e '.error.code == "blocklist_fetch_failed" and (.error.message | contains("no valid IP"))' >/dev/null 2>&1; then
+            ok "WAF blocklist empty-parse refusal names the reason"
+        else
+            fail "WAF blocklist empty parse: $(echo "$BL_EMPTY" | head -c 200)"
+        fi
+        BL_KEPT=$(api_get "/api/v1/waf/blocklist")
+        assert_json "$BL_KEPT" ".data.ip_count" "6" "WAF blocklist keeps the previous list on an empty parse"
+
+        # An out-of-bounds interval answers 400 with the bad_request
+        # code and leaves the effective source and interval unchanged.
+        assert_status PUT "$API/api/v1/waf/blocklist" "400" \
+            "WAF blocklist refuses an out-of-bounds interval" \
+            -H "Content-Type: application/json" -d '{"enabled": true, "refresh_interval_s": 5}'
+        BL_BAD=$(api_put "/api/v1/waf/blocklist" '{"enabled": true, "refresh_interval_s": 5}')
+        if echo "$BL_BAD" | jq -e '.error.code == "bad_request"' >/dev/null 2>&1; then
+            ok "WAF blocklist interval refusal names a bad request"
+        else
+            fail "WAF blocklist interval refusal: $(echo "$BL_BAD" | head -c 200)"
+        fi
+        BL_AFTER_BAD=$(api_get "/api/v1/waf/blocklist")
+        assert_json "$BL_AFTER_BAD" ".data.refresh_interval_s" "3600" \
+            "WAF blocklist interval stayed unchanged after a refused write"
+        assert_json "$BL_AFTER_BAD" ".data.source" "$BL_SRC" \
+            "WAF blocklist source stayed unchanged after a refused write"
+
+        # Disable and reset to the built-in feed in one call.
+        BL_RESET=$(api_put "/api/v1/waf/blocklist" '{"enabled": false, "source_url": "", "refresh_interval_s": 21600}')
+        assert_json "$BL_RESET" ".data.is_custom" "false" "WAF blocklist reset to the built-in feed"
+        assert_json "$BL_RESET" ".data.enabled" "false" "WAF blocklist disabled after the custom-source phase"
+    else
+        fail "WAF blocklist custom source: no runner IP or fixture port"
+    fi
+    [ -f "$BL_DIR/server.pid" ] && kill "$(cat "$BL_DIR/server.pid")" 2>/dev/null
+    rm -rf "$BL_DIR"
+
     # WAF custom rules: the listing publishes the categories a rule can
     # take, under the names the events carry (`SSRF`, not `s_s_r_f`).
     CR_LIST=$(api_get "/api/v1/waf/rules/custom")

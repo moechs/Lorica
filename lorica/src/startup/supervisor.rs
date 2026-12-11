@@ -800,10 +800,10 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // calls `close(); wait().await` on its clone.
         let task_tracker = tokio_util::task::TaskTracker::new();
 
-        // Spawn IP blocklist auto-refresh in supervisor
+        // Spawn IP blocklist auto-refresh in supervisor (the configured
+        // interval, six hours by default)
         let _blocklist_refresh = lorica_api::waf::spawn_blocklist_refresh(
             Arc::clone(&waf_engine),
-            std::time::Duration::from_secs(6 * 3600),
             &task_tracker,
         );
 
@@ -1989,15 +1989,18 @@ async fn record_received_drain_report(
 }
 
 /// Restore WAF runtime state for the supervisor from persisted settings:
-/// the IP blocklist (enable flag plus an initial Data-Shield fetch when
-/// on), the disabled-rule set, and custom rules. The supervisor owns the
-/// blocklist fetch; workers inherit the enable flag only.
+/// the IP blocklist (enable flag, source and interval, plus an initial
+/// fetch from the configured source when on), the disabled-rule set,
+/// and custom rules. The supervisor owns the blocklist fetch; workers
+/// inherit the settings only.
 async fn supervisor_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
     let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
-    if applied.blocklist_turned_on {
+    if applied.blocklist_turned_on
+        || (applied.blocklist_source_changed && waf_engine.ip_blocklist().is_enabled())
+    {
         match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
             Ok(count) => info!(count, "supervisor: IP blocklist loaded at startup"),
             Err(e) => warn!(error = %e, "supervisor: IP blocklist initial load failed"),

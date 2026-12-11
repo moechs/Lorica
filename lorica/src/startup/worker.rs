@@ -586,7 +586,8 @@ pub(crate) fn run_worker(
             );
             sla_flush_collector.start_flush_task(sla_flush_store, None, std::future::pending());
 
-            // IP blocklist: initial load + periodic refresh (every 6h)
+            // IP blocklist: initial load + periodic refresh (the configured
+            // interval, six hours by default)
             if waf_fwd_engine.ip_blocklist().is_enabled() {
                 match lorica_api::waf::fetch_and_load_blocklist(waf_fwd_engine.ip_blocklist()).await
                 {
@@ -601,11 +602,7 @@ pub(crate) fn run_worker(
             // is fine (worker shutdown is orchestrated by the
             // supervisor via SIGTERM + drain-timeout anyway).
             let worker_blocklist_tracker = tokio_util::task::TaskTracker::new();
-            lorica_api::waf::spawn_blocklist_refresh(
-                blocklist_engine,
-                std::time::Duration::from_secs(6 * 3600),
-                &worker_blocklist_tracker,
-            );
+            lorica_api::waf::spawn_blocklist_refresh(blocklist_engine, &worker_blocklist_tracker);
 
             // Forward WAF events and rate-limit bans to supervisor. A
             // write error reconnects: forwarding is what alerts and
@@ -1197,16 +1194,17 @@ fn worker_load_geoip(store: &Arc<Mutex<ConfigStore>>, resolver: &Arc<lorica_geoi
 }
 
 /// Restore WAF runtime state for a worker from persisted settings: the IP
-/// blocklist enable flag (workers inherit the flag only; single-process /
-/// supervisor owns the Data-Shield fetch), the disabled-rule set, and any
-/// custom rules. Synchronous - called outside a runtime, so it takes the
-/// store's blocking lock.
+/// blocklist enable flag, fetch source and refresh interval, the
+/// disabled-rule set, and any custom rules. A worker enforces its own
+/// copy of the list, fetched from the same source as every other process.
+/// Synchronous - called outside a runtime, so it takes the store's
+/// blocking lock.
 fn worker_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    // The blocklist itself is fetched by the background thread once the
-    // runtime runs, when the flag restored here says so.
+    // The list itself is fetched by the startup load and the background
+    // thread once the runtime runs, from the source restored here.
     lorica_api::waf::apply_waf_state(&store.blocking_lock(), waf_engine);
     // From here both reload paths (two-phase commit and the legacy
     // ConfigReload) re-read the WAF state through the per-process

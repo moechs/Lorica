@@ -2502,11 +2502,21 @@ export const api = {
   getBlocklistStatus: () =>
     request<BlocklistStatus>('GET', '/waf/blocklist'),
 
-  toggleBlocklist: (enabled: boolean) =>
-    request<BlocklistToggleResult>('PUT', '/waf/blocklist', { enabled }),
+  toggleBlocklist: (
+    enabled: boolean,
+    opts?: { sourceUrl?: string; refreshIntervalS?: number },
+  ) =>
+    request<BlocklistToggleResult>('PUT', '/waf/blocklist', {
+      enabled,
+      ...(opts?.sourceUrl !== undefined ? { source_url: opts.sourceUrl } : {}),
+      ...(opts?.refreshIntervalS !== undefined ? { refresh_interval_s: opts.refreshIntervalS } : {}),
+    }),
 
   reloadBlocklist: () =>
-    request<{ reloaded: boolean; ip_count: number; source: string }>('POST', '/waf/blocklist/reload'),
+    request<{ reloaded: boolean; ip_count: number; source: string; is_custom: boolean }>(
+      'POST',
+      '/waf/blocklist/reload',
+    ),
 
   // WAF Custom Rules
   listCustomRules: () =>
@@ -3005,7 +3015,13 @@ export interface CustomWafRulesResponse {
 export interface BlocklistToggleResult {
   enabled: boolean;
   ip_count: number;
-  /** Why the list could not be fetched when it was turned on. */
+  /** The effective fetch source after the write. */
+  source: string;
+  /** Whether the source is operator-configured rather than built-in. */
+  is_custom: boolean;
+  /** The refetch interval in seconds after the write. */
+  refresh_interval_s: number;
+  /** Why the list could not be fetched when it was turned on or its source moved. */
   load_error?: string;
 }
 
@@ -3104,7 +3120,12 @@ export interface AcmeDnsManualResponse {
 export interface BlocklistStatus {
   enabled: boolean;
   ip_count: number;
+  /** The effective fetch source: the built-in feed or the operator's URL. */
   source: string;
+  /** Whether the source is operator-configured rather than built-in. */
+  is_custom: boolean;
+  /** The refetch interval in seconds. */
+  refresh_interval_s: number;
 }
 
 export interface WorkerStatus {

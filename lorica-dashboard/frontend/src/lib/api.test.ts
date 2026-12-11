@@ -703,3 +703,33 @@ describe('fleetQuery', () => {
     expect(q.get('limit')).toBe('0');
   });
 });
+
+describe('api.toggleBlocklist', () => {
+  it('sends the source and interval under their snake_case API names', async () => {
+    mockFetch({ enabled: true, ip_count: 3, source: 'x', is_custom: true });
+    await api.toggleBlocklist(true, {
+      sourceUrl: 'http://mirror.internal/list.txt',
+      refreshIntervalS: 3600,
+    });
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/v1/waf/blocklist',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({
+          enabled: true,
+          source_url: 'http://mirror.internal/list.txt',
+          refresh_interval_s: 3600,
+        }),
+      }),
+    );
+  });
+
+  it('omits absent options so a plain toggle leaves the stored source alone', async () => {
+    mockFetch({ enabled: false, ip_count: 0, source: 'x', is_custom: false });
+    await api.toggleBlocklist(false);
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/v1/waf/blocklist',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: false }) }),
+    );
+  });
+});

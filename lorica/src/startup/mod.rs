@@ -1867,7 +1867,6 @@ mod tests {
         ));
         let blocklist = lorica_api::waf::spawn_blocklist_refresh(
             Arc::new(lorica_waf::WafEngine::new()),
-            IDLE,
             &tracker,
         );
         let sessions = lorica_api::middleware::auth::SessionStore::new(Arc::clone(&store))

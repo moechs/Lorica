@@ -55,6 +55,10 @@ function node(id: string, name: string): ClusterNodeResponse {
   };
 }
 
+/** The built-in feed, as the server reports it when no custom source is set. */
+const BUILT_IN_BLOCKLIST_URL =
+  'https://raw.githubusercontent.com/duggytuxy/Data-Shield_IPv4_Blocklist/refs/heads/main/prod_data-shield_ipv4_blocklist.txt';
+
 /** A WAF event whose matched value is `matched`, which the table shows verbatim. */
 function wafEvent(matched: string): WafEvent {
   return {
@@ -111,7 +115,13 @@ beforeEach(() => {
     data: { rules: [], total: 0, enabled: 0, categories: ['sql_injection', 'SSRF', 'ip_blocklist'] },
   });
   vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({
-    data: { enabled: false, ip_count: 0, source: '' },
+    data: {
+      enabled: false,
+      ip_count: 0,
+      source: BUILT_IN_BLOCKLIST_URL,
+      is_custom: false,
+      refresh_interval_s: 21600,
+    },
   });
   vi.spyOn(api, 'listCustomRules').mockResolvedValue({
     data: { rules: [], total: 0, categories: ['sql_injection', 'SSRF', 'XXE'] },
@@ -426,7 +436,14 @@ describe('Security page, failures are said, never shown as success (G1)', () => 
 
   it('warns when the blocklist turned on but its list could not be fetched', async () => {
     vi.spyOn(api, 'toggleBlocklist').mockResolvedValue({
-      data: { enabled: true, ip_count: 0, load_error: 'failed to fetch blocklist' },
+      data: {
+        enabled: true,
+        ip_count: 0,
+        source: BUILT_IN_BLOCKLIST_URL,
+        is_custom: false,
+        refresh_interval_s: 21600,
+        load_error: 'failed to fetch blocklist',
+      },
     });
     const reload = vi.spyOn(api, 'reloadBlocklist');
     render(Security);
@@ -435,8 +452,164 @@ describe('Security page, failures are said, never shown as success (G1)', () => 
 
     await waitFor(() => expect(lastToast()?.type).toBe('warning'));
     expect(lastToast()?.message).toContain('failed to fetch blocklist');
-    // The server fetched on enable; the page no longer fires a second one.
+    // The server owns the fetch and reports its result; the page only reads it.
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('saves a custom source and interval from the blocklist card', async () => {
+    const toggle = vi.spyOn(api, 'toggleBlocklist').mockResolvedValue({
+      data: {
+        enabled: false,
+        ip_count: 0,
+        source: 'http://mirror.internal/list.txt',
+        is_custom: true,
+        refresh_interval_s: 3600,
+      },
+    });
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+
+    // The status load is async: wait until the card shows the loaded
+    // source, or the load's input sync would overwrite what is typed.
+    await waitFor(() =>
+      expect(screen.getByText(BUILT_IN_BLOCKLIST_URL)).toBeInTheDocument(),
+    );
+    const urlInput = await screen.findByLabelText('Source URL');
+    await fireEvent.input(urlInput, { target: { value: 'http://mirror.internal/list.txt' } });
+    await fireEvent.input(screen.getByLabelText('Refresh interval (seconds)'), {
+      target: { value: '3600' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Source & Interval' }));
+
+    await waitFor(() =>
+      expect(toggle).toHaveBeenCalledWith(false, {
+        sourceUrl: 'http://mirror.internal/list.txt',
+        refreshIntervalS: 3600,
+      }),
+    );
+    // The card's source link follows the saved state.
+    await waitFor(() =>
+      expect(screen.getByText('http://mirror.internal/list.txt')).toBeInTheDocument(),
+    );
+    expect(lastToast()?.type).toBe('success');
+  });
+
+  it('resets the source and interval to the built-in feed', async () => {
+    vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({
+      data: {
+        enabled: true,
+        ip_count: 3,
+        source: 'http://mirror.internal/list.txt',
+        is_custom: true,
+        refresh_interval_s: 3600,
+      },
+    });
+    const toggle = vi.spyOn(api, 'toggleBlocklist').mockResolvedValue({
+      data: {
+        enabled: true,
+        ip_count: 3,
+        source: BUILT_IN_BLOCKLIST_URL,
+        is_custom: false,
+        refresh_interval_s: 21600,
+      },
+    });
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+
+    // Wait for the custom-source status to load: it enables the reset.
+    await waitFor(() =>
+      expect(screen.getByText('http://mirror.internal/list.txt')).toBeInTheDocument(),
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Reset to Built-in' }));
+
+    await waitFor(() =>
+      expect(toggle).toHaveBeenCalledWith(true, { sourceUrl: '', refreshIntervalS: 21600 }),
+    );
+    expect(lastToast()?.message).toContain('built-in');
+  });
+
+  it('warns when a saved source could not be fetched and the old list stays', async () => {
+    vi.spyOn(api, 'toggleBlocklist').mockResolvedValue({
+      data: {
+        enabled: true,
+        ip_count: 5,
+        source: 'http://mirror.internal/list.txt',
+        is_custom: true,
+        refresh_interval_s: 21600,
+        load_error: 'blocklist source returned no valid IP entries; keeping the previous list',
+      },
+    });
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+
+    await waitFor(() =>
+      expect(screen.getByText(BUILT_IN_BLOCKLIST_URL)).toBeInTheDocument(),
+    );
+    const urlInput = await screen.findByLabelText('Source URL');
+    await fireEvent.input(urlInput, { target: { value: 'http://mirror.internal/list.txt' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Source & Interval' }));
+
+    await waitFor(() => expect(lastToast()?.type).toBe('warning'));
+    expect(lastToast()?.message).toContain('no valid IP entries');
+  });
+
+  it('says the settings were not saved when the server refuses them', async () => {
+    const toggle = vi.spyOn(api, 'toggleBlocklist').mockResolvedValue({
+      error: {
+        code: 'bad_request',
+        message: 'the server refused the blocklist write',
+      },
+    } as never);
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+
+    await waitFor(() =>
+      expect(screen.getByText(BUILT_IN_BLOCKLIST_URL)).toBeInTheDocument(),
+    );
+    await fireEvent.input(await screen.findByLabelText('Refresh interval (seconds)'), {
+      target: { value: '3600' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Source & Interval' }));
+
+    await waitFor(() => expect(lastToast()?.type).toBe('error'));
+    expect(lastToast()?.message).toContain('not saved');
+    expect(toggle).toHaveBeenCalled();
+  });
+
+  it('checks the interval bounds in the card before saving', async () => {
+    const toggle = vi.spyOn(api, 'toggleBlocklist');
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+
+    await waitFor(() =>
+      expect(screen.getByText(BUILT_IN_BLOCKLIST_URL)).toBeInTheDocument(),
+    );
+    await fireEvent.input(await screen.findByLabelText('Refresh interval (seconds)'), {
+      target: { value: '5' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Source & Interval' }));
+
+    await waitFor(() => expect(lastToast()?.type).toBe('error'));
+    expect(lastToast()?.message).toContain('not saved');
+    expect(toggle).not.toHaveBeenCalled();
+  });
+
+  it('rejects a source URL with credentials locally', async () => {
+    const toggle = vi.spyOn(api, 'toggleBlocklist');
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+
+    await waitFor(() =>
+      expect(screen.getByText(BUILT_IN_BLOCKLIST_URL)).toBeInTheDocument(),
+    );
+    await fireEvent.input(await screen.findByLabelText('Source URL'), {
+      target: { value: 'https://user:secret@mirror.internal/list.txt' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Source & Interval' }));
+
+    await waitFor(() => expect(lastToast()?.type).toBe('error'));
+    expect(lastToast()?.message).toContain('without credentials');
+    expect(toggle).not.toHaveBeenCalled();
   });
 });
 

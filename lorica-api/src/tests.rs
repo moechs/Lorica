@@ -6755,6 +6755,381 @@ async fn test_apply_waf_state_follows_the_store() {
     assert!(engine.list_custom_rules().is_empty());
 }
 
+/// The two crates that hold the blocklist's shipped cadence do not
+/// depend on each other; this is the drift gate that keeps the
+/// engine's initial interval equal to the settings default.
+#[test]
+fn the_blocklist_source_defaults_agree_across_crates() {
+    assert_eq!(
+        lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S as u32,
+        lorica_waf::ip_blocklist::DEFAULT_REFRESH_INTERVAL_S
+    );
+    let bl = lorica_waf::IpBlocklist::new();
+    assert_eq!(
+        bl.refresh_interval_s(),
+        lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S as u32
+    );
+    assert_eq!(
+        bl.source_url(),
+        lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL
+    );
+}
+
+/// The state sync carries the source and the interval, reports a
+/// source move once, and clamps an interval an import or a replicated
+/// blob left outside the bounds.
+#[test]
+fn apply_waf_state_syncs_the_blocklist_source_and_interval() {
+    let store = lorica_config::ConfigStore::open_in_memory().expect("test setup");
+    let engine = lorica_waf::WafEngine::new();
+    let mut settings = store.get_global_settings().expect("settings");
+    settings.ip_blocklist_enabled = true;
+    settings.ip_blocklist_url = "http://mirror.internal/list.txt".to_string();
+    settings.ip_blocklist_refresh_interval_s = 3600;
+    store.update_global_settings(&settings).expect("settings");
+
+    let applied = crate::waf::apply_waf_state(&store, &engine);
+    assert!(applied.blocklist_turned_on);
+    assert!(
+        applied.blocklist_source_changed,
+        "the engine starts on the built-in feed; a stored custom source is a move"
+    );
+    assert_eq!(
+        engine.ip_blocklist().source_url(),
+        "http://mirror.internal/list.txt"
+    );
+    assert_eq!(engine.ip_blocklist().refresh_interval_s(), 3600);
+
+    let again = crate::waf::apply_waf_state(&store, &engine);
+    assert!(!again.blocklist_turned_on);
+    assert!(!again.blocklist_source_changed, "nothing moved");
+
+    // A source move while on is reported so the caller refetches.
+    let mut moved = store.get_global_settings().expect("settings");
+    moved.ip_blocklist_url = "https://elsewhere.example/list.txt".to_string();
+    store.update_global_settings(&moved).expect("settings");
+    let applied = crate::waf::apply_waf_state(&store, &engine);
+    assert!(!applied.blocklist_turned_on);
+    assert!(applied.blocklist_source_changed);
+
+    // The empty form resets to the built-in feed, and is a move too.
+    let mut reset = store.get_global_settings().expect("settings");
+    reset.ip_blocklist_url = String::new();
+    store.update_global_settings(&reset).expect("settings");
+    let applied = crate::waf::apply_waf_state(&store, &engine);
+    assert!(applied.blocklist_source_changed);
+    assert_eq!(
+        engine.ip_blocklist().source_url(),
+        lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL
+    );
+
+    // An out-of-bounds interval from a path the API validator does not
+    // guard is clamped, never slept on.
+    let mut wild = store.get_global_settings().expect("settings");
+    wild.ip_blocklist_refresh_interval_s = 1;
+    store.update_global_settings(&wild).expect("settings");
+    crate::waf::apply_waf_state(&store, &engine);
+    assert_eq!(
+        engine.ip_blocklist().refresh_interval_s(),
+        lorica_config::models::GlobalSettings::IP_BLOCKLIST_REFRESH_INTERVAL_MIN_S as u32
+    );
+}
+
+/// The state sync validates the stored source, so a source from an
+/// import or a replicated blob resolves to a usable http(s) URL: a
+/// non-http scheme, userinfo or an overlong URL becomes the built-in
+/// feed, which is what the fetcher uses and the status endpoint shows.
+#[test]
+fn apply_waf_state_validates_a_stored_blocklist_source() {
+    let store = lorica_config::ConfigStore::open_in_memory().expect("test setup");
+    let engine = lorica_waf::WafEngine::new();
+    let mut settings = store.get_global_settings().expect("settings");
+    settings.ip_blocklist_enabled = true;
+
+    for bad in [
+        "ftp://mirror.internal/list.txt".to_string(),
+        "http://user:secret@mirror.internal/list.txt".to_string(),
+        format!("https://example.com/{}", "a".repeat(2100)),
+    ] {
+        settings.ip_blocklist_url = bad;
+        store.update_global_settings(&settings).expect("settings");
+        engine
+            .ip_blocklist()
+            .set_source_url("http://old.example/list.txt");
+
+        crate::waf::apply_waf_state(&store, &engine);
+
+        assert_eq!(
+            engine.ip_blocklist().source_url(),
+            lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL
+        );
+        assert!(!engine.ip_blocklist().is_custom_source());
+    }
+}
+
+#[test]
+fn blocklist_source_url_validation_covers_the_operator_forms() {
+    use crate::waf::validate_blocklist_source_url as validate;
+    // The reset forms pass as the empty string.
+    assert_eq!(validate("").expect("empty"), "");
+    assert_eq!(validate("   ").expect("whitespace"), "");
+    // http and https, public and internal, are the operator's to pick.
+    for good in [
+        "https://raw.githubusercontent.com/feed/list.txt",
+        "http://mirror.internal/list.txt",
+        "http://192.168.1.10:8000/list.txt",
+        "https://example.com/list.txt?token=abc",
+    ] {
+        assert_eq!(validate(good).expect(good), good);
+    }
+    assert_eq!(
+        validate("  https://example.com/list.txt  ").expect("trimmed"),
+        "https://example.com/list.txt"
+    );
+    for bad in [
+        "ftp://example.com/list.txt",
+        "file:///etc/passwd",
+        "not a url",
+        "/relative/path",
+        "https://user:pass@example.com/list.txt",
+        "https://user@example.com/list.txt",
+    ] {
+        assert!(validate(bad).is_err(), "{bad} must be refused");
+    }
+    let long = format!("https://example.com/{}", "a".repeat(2100));
+    assert!(validate(&long).is_err(), "over the length cap");
+}
+
+#[test]
+fn blocklist_refresh_interval_validation_holds_the_bounds() {
+    use crate::waf::validate_blocklist_refresh_interval as validate;
+    let min = lorica_config::models::GlobalSettings::IP_BLOCKLIST_REFRESH_INTERVAL_MIN_S;
+    let max = lorica_config::models::GlobalSettings::IP_BLOCKLIST_REFRESH_INTERVAL_MAX_S;
+    assert_eq!(validate(min).expect("min"), min);
+    assert_eq!(validate(max).expect("max"), max);
+    assert_eq!(validate(21_600).expect("default"), 21_600);
+    assert!(validate(min - 1).is_err());
+    assert!(validate(max + 1).is_err());
+    assert!(validate(0).is_err());
+    assert!(validate(-5).is_err());
+}
+
+/// Serve `body` over HTTP/1.1 on a random loopback port, `connections`
+/// times, and answer with the URL to reach it. The blocklist fetcher
+/// sends one GET per fetch; `Connection: close` keeps each exchange on
+/// its own socket.
+async fn serve_blocklist_body(body: &'static str, connections: usize) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test setup: bind");
+    let addr = listener.local_addr().expect("test setup: addr");
+    tokio::spawn(async move {
+        for _ in 0..connections {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let mut total = Vec::new();
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total.extend_from_slice(&buf[..n]);
+                        if total.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                        if total.len() > 16_384 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    format!("http://{addr}/list.txt")
+}
+
+/// The whole operator flow against a local source: enable with a
+/// custom URL and interval, read the status, move to a source that
+/// answers with no valid IP (the previous list stays enforced), then
+/// disable and reset to the built-in feed without a fetch.
+#[tokio::test]
+async fn blocklist_toggle_fetches_a_custom_source_and_reports_it() {
+    let good_url = serve_blocklist_body("192.0.2.1\n192.0.2.2\n# comment\n192.0.2.3\n", 1).await;
+    let bad_url = serve_blocklist_body("<html><body>not a list</body></html>", 1).await;
+
+    let (state, session_store, rate_limiter) = test_state_with_waf().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+
+    let (status, body) = json_call(
+        router.clone(),
+        "PUT",
+        "/api/v1/waf/blocklist",
+        &cookie,
+        Some(serde_json::json!({
+            "enabled": true,
+            "source_url": good_url,
+            "refresh_interval_s": 3600,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let data = &body["data"];
+    assert_eq!(data["enabled"], true);
+    assert_eq!(data["ip_count"], 3, "{body}");
+    assert_eq!(data["source"], good_url.as_str());
+    assert_eq!(data["is_custom"], true);
+    assert_eq!(data["refresh_interval_s"], 3600);
+    assert!(data.get("load_error").is_none(), "{body}");
+
+    // The status endpoint reports the same effective state.
+    let (status, body) = json_call(
+        router.clone(),
+        "GET",
+        "/api/v1/waf/blocklist",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["source"], good_url.as_str());
+    assert_eq!(body["data"]["is_custom"], true);
+    assert_eq!(body["data"]["refresh_interval_s"], 3600);
+
+    // The write persisted.
+    {
+        let s = state.store.lock().await;
+        let settings = s.get_global_settings().expect("settings");
+        assert_eq!(settings.ip_blocklist_url, good_url);
+        assert_eq!(settings.ip_blocklist_refresh_interval_s, 3600);
+        assert!(settings.ip_blocklist_enabled);
+    }
+
+    // Moving to a source with no valid IP keeps the enforced list and
+    // says why.
+    let (status, body) = json_call(
+        router.clone(),
+        "PUT",
+        "/api/v1/waf/blocklist",
+        &cookie,
+        Some(serde_json::json!({ "enabled": true, "source_url": bad_url })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let data = &body["data"];
+    assert_eq!(data["ip_count"], 3, "the previous list stays enforced");
+    assert!(
+        data["load_error"]
+            .as_str()
+            .expect("load_error")
+            .contains("no valid IP entries"),
+        "{body}"
+    );
+
+    // Disable and reset in one call: no fetch, the built-in feed is
+    // back as the source.
+    let (status, body) = json_call(
+        router.clone(),
+        "PUT",
+        "/api/v1/waf/blocklist",
+        &cookie,
+        Some(serde_json::json!({ "enabled": false, "source_url": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["enabled"], false);
+    assert_eq!(body["data"]["is_custom"], false);
+    assert_eq!(
+        body["data"]["source"],
+        lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL
+    );
+    {
+        let s = state.store.lock().await;
+        let settings = s.get_global_settings().expect("settings");
+        assert!(settings.ip_blocklist_url.is_empty());
+        assert!(!settings.ip_blocklist_enabled);
+    }
+}
+
+/// A custom source may carry IPv6 and IPv4-mapped entries: both load,
+/// and the engine blocks the addresses they name in either spelling.
+#[tokio::test]
+async fn blocklist_custom_source_loads_ipv6_and_mapped_entries() {
+    let url = serve_blocklist_body(
+        "192.0.2.1\n2001:db8::1\n::ffff:192.0.2.2\n# mixed families\n",
+        1,
+    )
+    .await;
+    let (state, session_store, rate_limiter) = test_state_with_waf().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+
+    let (status, body) = json_call(
+        router,
+        "PUT",
+        "/api/v1/waf/blocklist",
+        &cookie,
+        Some(serde_json::json!({ "enabled": true, "source_url": url })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["ip_count"], 3, "{body}");
+
+    let engine = state.waf_engine.as_ref().expect("test setup: waf engine");
+    let bl = engine.ip_blocklist();
+    assert!(bl.is_blocked_str("192.0.2.1"));
+    assert!(bl.is_blocked_str("2001:db8::1"));
+    // The mapped entry was stored as the IPv4 it carries, and the
+    // lookup reads either spelling.
+    assert!(bl.is_blocked_str("192.0.2.2"));
+    assert!(bl.is_blocked_str("::ffff:192.0.2.2"));
+    assert!(!bl.is_blocked_str("2001:db8::2"));
+}
+
+/// A refused body writes nothing: the stored source, interval and
+/// flag stay as they were.
+#[tokio::test]
+async fn blocklist_toggle_refuses_invalid_bodies_without_writing() {
+    let (state, session_store, rate_limiter) = test_state_with_waf().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let router = app(state.clone(), session_store, rate_limiter);
+
+    for bad in [
+        serde_json::json!({ "enabled": true, "source_url": "ftp://example.com/list.txt" }),
+        serde_json::json!({ "enabled": true, "source_url": "https://u:p@example.com/l.txt" }),
+        serde_json::json!({ "enabled": true, "refresh_interval_s": 5 }),
+        serde_json::json!({ "enabled": true, "refresh_interval_s": 999_999_999 }),
+    ] {
+        let (status, body) = json_call(
+            router.clone(),
+            "PUT",
+            "/api/v1/waf/blocklist",
+            &cookie,
+            Some(bad.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+
+    let s = state.store.lock().await;
+    let settings = s.get_global_settings().expect("settings");
+    assert!(settings.ip_blocklist_url.is_empty());
+    assert!(!settings.ip_blocklist_enabled);
+    assert_eq!(
+        settings.ip_blocklist_refresh_interval_s,
+        lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
+    );
+}
+
 /// The Settings page classifies a User-Agent without naming a route; the
 /// endpoint required `route_id` and answered 400 to every test (B8).
 #[tokio::test]

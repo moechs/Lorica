@@ -244,12 +244,19 @@ async fn apply_waf_state_from_store(store: &Arc<Mutex<ConfigStore>>) {
         return;
     };
     let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, engine);
-    if applied.blocklist_turned_on {
+    if applied.blocklist_turned_on
+        || (applied.blocklist_source_changed && engine.ip_blocklist().is_enabled())
+    {
         let engine = Arc::clone(engine);
         tokio::spawn(async move {
             match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist()).await {
-                Ok(count) => info!(count, "IP blocklist turned on; list loaded"),
-                Err(e) => warn!(error = %e, "IP blocklist turned on; initial load failed"),
+                Ok(count) => info!(
+                    count,
+                    "IP blocklist turned on or source changed; list loaded"
+                ),
+                Err(e) => {
+                    warn!(error = %e, "IP blocklist turned on or source changed; load failed")
+                }
             }
         });
     }

@@ -122,6 +122,14 @@
 >   route. Every one is additive, so 1.10.7 still opens the database
 >   after a rollback (`docs/hot-upgrade.md`, "Rollback"). The column
 >   sets are the `STREAM_*_COLUMNS` constants beside the migrations.
+> - After 1.11.1 (migration 82): no table, no column, no row. It exists
+>   for the schema version alone: `ip_blocklist_url` and
+>   `ip_blocklist_refresh_interval_s` joined the replicated settings
+>   blob, and a follower behind on schema is refused at the handshake
+>   rather than handed fields it cannot decode. On 62's argument,
+>   `CANONICAL_FORMAT_VERSION` stays 3: a follower upgraded first must
+>   still read a 1.11.1 control plane's blob, where both fields default
+>   to the built-in feed and the shipped six-hour cadence.
 >
 > The `Route` table grew from 9 columns to 30+ (basic-auth,
 > stale-while-revalidate, rate-limit struct, geoip, mTLS, forward-auth,

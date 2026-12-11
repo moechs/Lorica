@@ -310,6 +310,20 @@ fn diff_settings(current: &GlobalSettings, incoming: &GlobalSettings) -> Setting
             new_value: incoming.ip_blocklist_enabled.to_string(),
         });
     }
+    if current.ip_blocklist_url != incoming.ip_blocklist_url {
+        changes.push(SettingChange {
+            key: "ip_blocklist_url".to_string(),
+            old_value: current.ip_blocklist_url.clone(),
+            new_value: incoming.ip_blocklist_url.clone(),
+        });
+    }
+    if current.ip_blocklist_refresh_interval_s != incoming.ip_blocklist_refresh_interval_s {
+        changes.push(SettingChange {
+            key: "ip_blocklist_refresh_interval_s".to_string(),
+            old_value: current.ip_blocklist_refresh_interval_s.to_string(),
+            new_value: incoming.ip_blocklist_refresh_interval_s.to_string(),
+        });
+    }
     if current.max_global_connections != incoming.max_global_connections {
         changes.push(SettingChange {
             key: "max_global_connections".to_string(),

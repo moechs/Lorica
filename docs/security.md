@@ -730,6 +730,57 @@ untouched. The JSON and form endpoints on the same host keep full
 WAF coverage, because those bodies are inspectable and under the scan
 window.
 
+### IP blocklist (custom source)
+
+The global IP blocklist is a plain-text feed, one IP per line, `#`
+comments and blank lines ignored. It is enforced
+on every HTTP request before the WAF rules and on every layer-4
+stream admission, O(1) per lookup. The WAF whitelist bypasses it.
+An IPv4-mapped entry (`::ffff:192.0.2.1`) is read as the IPv4 address
+it carries, the same canonical form every client address is resolved
+to, so a mapped entry in a custom feed matches the client it names;
+lookups read the canonical form from either spelling.
+
+**Source.** The built-in source is the Data-Shield IPv4 Blocklist
+(~80,000 entries, updated every 6 hours). The source is
+operator-configurable on the Security page's IP Blocklist card or via
+`PUT /api/v1/waf/blocklist` (`source_url`; the empty string resets to
+the built-in feed). A custom source is the same plain-text shape - an
+internal mirror of the built-in feed, a commercial feed, or a list
+exported from your own tooling. The setting replicates to every
+follower, and each process (supervisor, every worker, every follower)
+fetches its own copy.
+
+**Refresh.** `refresh_interval_s` sets the refetch cadence, 300 s
+(5 minutes) to 604,800 s (7 days), default 21,600 s (6 hours). A change
+applies within 30 seconds; *Reload Now* fetches at once. A failed
+fetch keeps the previous list enforced and is logged; the toggle and
+reload answers say why in `load_error`.
+
+**What the fetcher refuses.**
+- A source URL that is not http/https, carries userinfo
+  (`user:pass@`), or is longer than 2048 bytes: `400` at write time.
+- A response over 32 MiB (declared or streamed): the previous list
+  stays.
+- A body that parses to no valid IP line (an HTML error page served
+  with status 200, a truncated mirror): the previous list stays, and
+  the answer says `no valid IP entries`. CIDR lines are skipped, as
+  they always were - feed host addresses, not ranges.
+- Redirects: never followed (audit L-7). A feed that answers `302`
+  fails the fetch; mirror the content, do not redirect to it.
+- A configuration change during a fetch: the configured flag and
+  source stay authoritative. A response fetched under an earlier
+  configuration is not installed, so the enforced list always matches
+  the source and interval the status endpoint reports.
+
+**Trust boundary.** http and internal addresses are allowed on
+purpose: an operator mirroring the feed inside their network is the
+use case, and the write needs the operator role. The operator is
+trusted with the URL; the feed's content is not trusted with anything
+beyond IP lines. A URL's query string is visible to every operator
+(the status endpoint shows the source) and lands in the audit row of
+the write - put no credentials in it.
+
 ### Database
 - SQLite with WAL mode for crash safety
 - `PRAGMA busy_timeout=5000` for concurrent worker access

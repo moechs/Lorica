@@ -11,6 +11,8 @@ Author: Rwx-G
 
 ### Added
 
+- **The IP blocklist's source and cadence are the operator's to set.** The Security page's IP Blocklist card takes a source URL and a refresh interval, and `PUT /api/v1/waf/blocklist` carries them (`source_url`, `refresh_interval_s`): an internal mirror of the built-in Data-Shield feed, a commercial feed, or any plain-text list of one IP per line. The empty URL resets to the built-in feed. The interval runs from 5 minutes to 7 days (default 6 hours) and a change applies within 30 seconds; *Reload Now* still fetches at once. Both settings replicate to every follower, and every process fetches its own copy. A custom URL must be http or https without userinfo and fit 2048 bytes; the source is validated on write and on state sync, so an imported or replicated URL resolves to a usable feed. The fetch follows no redirects (audit L-7), refuses a body over 32 MiB, and keeps the previous list enforced when a source answers with no valid IP line. A source change or a disable while a fetch is in flight keeps the configured flag and source authoritative, so the enforced list always matches the reported state. The Security page validates the same bounds before saving. The status endpoint reports the effective source, whether it is custom, and the interval.
+
 ### Changed
 
 ### Fixed

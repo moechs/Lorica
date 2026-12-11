@@ -559,33 +559,109 @@ pub async fn delete_custom_rule(
 pub async fn get_blocklist_status(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (enabled, count) = if let Some(ref engine) = state.waf_engine {
+    let (enabled, count, source, is_custom, interval_s) = if let Some(ref engine) = state.waf_engine
+    {
         let bl = engine.ip_blocklist();
-        (bl.is_enabled(), bl.len())
+        (
+            bl.is_enabled(),
+            bl.len(),
+            bl.source_url(),
+            bl.is_custom_source(),
+            bl.refresh_interval_s(),
+        )
     } else {
-        (false, 0)
+        (
+            false,
+            0,
+            lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL.to_string(),
+            false,
+            lorica_waf::ip_blocklist::DEFAULT_REFRESH_INTERVAL_S,
+        )
     };
     Ok(json_data(serde_json::json!({
         "enabled": enabled,
         "ip_count": count,
-        "source": lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL,
+        "source": source,
+        "is_custom": is_custom,
+        "refresh_interval_s": interval_s,
     })))
 }
 
-/// JSON body for toggling the IP blocklist on or off.
+/// JSON body for configuring the IP blocklist.
 #[derive(Debug, Deserialize)]
 pub struct BlocklistToggleRequest {
     /// Desired state for the IP blocklist (`true` = active).
     pub enabled: bool,
+    /// Custom fetch source. Absent leaves the stored source alone;
+    /// the empty string resets to the built-in Data-Shield feed;
+    /// anything else must be an http(s) URL without userinfo.
+    #[serde(default)]
+    pub source_url: Option<String>,
+    /// Refetch interval in seconds, bounded by
+    /// `GlobalSettings::IP_BLOCKLIST_REFRESH_INTERVAL_MIN_S..=MAX_S`.
+    /// Absent leaves the stored interval alone.
+    #[serde(default)]
+    pub refresh_interval_s: Option<i32>,
 }
 
-/// PUT /api/v1/waf/blocklist - enable or disable the IP blocklist
+/// The longest custom blocklist source URL the API accepts, in bytes.
+const BLOCKLIST_URL_MAX_LEN: usize = 2048;
+
+/// Validate a custom blocklist source URL. The empty form is the
+/// reset to the built-in feed and passes as itself. A custom URL must
+/// parse, speak http or https, and carry no userinfo: credentials
+/// belong in no URL this product stores, echoes on a status endpoint
+/// and writes to an audit row. Internal addresses are allowed on
+/// purpose - an operator mirroring the feed inside their network is
+/// the use case - and the fetcher's no-redirect policy (audit L-7)
+/// still holds, so a feed cannot bounce the fetch elsewhere.
+pub(crate) fn validate_blocklist_source_url(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > BLOCKLIST_URL_MAX_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "blocklist source URL is longer than {BLOCKLIST_URL_MAX_LEN} bytes"
+        )));
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| ApiError::BadRequest(format!("invalid blocklist source URL: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ApiError::BadRequest(
+            "blocklist source URL must be http or https".into(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::BadRequest(
+            "blocklist source URL must not carry userinfo (user:password@)".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a blocklist refetch interval against the shipped bounds.
+pub(crate) fn validate_blocklist_refresh_interval(interval_s: i32) -> Result<i32, ApiError> {
+    let min = lorica_config::models::GlobalSettings::IP_BLOCKLIST_REFRESH_INTERVAL_MIN_S;
+    let max = lorica_config::models::GlobalSettings::IP_BLOCKLIST_REFRESH_INTERVAL_MAX_S;
+    if !(min..=max).contains(&interval_s) {
+        return Err(ApiError::BadRequest(format!(
+            "ip_blocklist_refresh_interval_s must be in {min}..={max}"
+        )));
+    }
+    Ok(interval_s)
+}
+
+/// PUT /api/v1/waf/blocklist - configure the IP blocklist
 ///
-/// Turning it on fetches the list into this process at once, so the
-/// answer counts what is now enforced; before, the list stayed empty
-/// until the six-hourly refresh. Each worker fetches its own copy when
-/// the reload this signals reaches it ([`apply_waf_state`]). A failed
-/// fetch leaves the blocklist on, empty, and says why in `load_error`.
+/// Enables or disables the blocklist, and optionally moves its fetch
+/// source (`source_url`, empty = the built-in feed) or its refetch
+/// interval (`refresh_interval_s`). Turning it on, or changing the
+/// source while it is on, fetches the list into this process at once,
+/// so the answer counts what is now enforced. Each worker fetches its
+/// own copy when the reload this signals reaches it
+/// ([`apply_waf_state`]). A failed fetch keeps the previous list and
+/// says why in `load_error`.
 pub async fn toggle_blocklist(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -599,28 +675,61 @@ pub async fn toggle_blocklist(
         .ok_or_else(|| ApiError::BadRequest("WAF engine not initialized".into()))?;
 
     let enabled = body.enabled;
+    // Validate before anything is written: a refused body leaves the
+    // stored source, interval and flag exactly as they were.
+    let new_source = body
+        .source_url
+        .as_deref()
+        .map(validate_blocklist_source_url)
+        .transpose()?;
+    let new_interval = body
+        .refresh_interval_s
+        .map(validate_blocklist_refresh_interval)
+        .transpose()?;
+
+    let stored_source = new_source.clone();
     db_blocking(&state.store, move |store| {
         let mut settings = store.get_global_settings()?;
         settings.ip_blocklist_enabled = enabled;
+        if let Some(url) = &stored_source {
+            settings.ip_blocklist_url = url.clone();
+        }
+        if let Some(interval_s) = new_interval {
+            settings.ip_blocklist_refresh_interval_s = interval_s;
+        }
         store.update_global_settings(&settings)
     })
     .await?;
 
-    let turned_on = enabled && !engine.ip_blocklist().is_enabled();
-    engine.ip_blocklist().set_enabled(enabled);
-    let load_error = if turned_on {
-        fetch_and_load_blocklist(engine.ip_blocklist()).await.err()
+    let blocklist = engine.ip_blocklist();
+    let turned_on = enabled && !blocklist.is_enabled();
+    let previous_source = blocklist.source_url();
+    blocklist.set_enabled(enabled);
+    if let Some(url) = &new_source {
+        blocklist.set_source_url(url);
+    }
+    if let Some(interval_s) = new_interval {
+        blocklist.set_refresh_interval_s(interval_s as u32);
+    }
+    let source_changed = blocklist.source_url() != previous_source;
+    let load_error = if enabled && (turned_on || source_changed) {
+        fetch_and_load_blocklist(blocklist).await.err()
     } else {
         None
     };
-    let count = engine.ip_blocklist().len();
+    let count = blocklist.len();
 
     // Notify workers so they apply the new blocklist state
     state.notify_config_changed();
 
     let mut payload = serde_json::json!({
-        "enabled": body.enabled,
+        // The answer reports the enforced state: the source or flag
+        // that applies after this write and any concurrent change.
+        "enabled": blocklist.is_enabled(),
         "ip_count": count,
+        "source": blocklist.source_url(),
+        "is_custom": blocklist.is_custom_source(),
+        "refresh_interval_s": blocklist.refresh_interval_s(),
     });
     if let Some(reason) = &load_error {
         payload["load_error"] = serde_json::Value::String(reason.clone());
@@ -645,6 +754,13 @@ pub struct WafStateApplied {
     /// The IP blocklist went from off to on: the list itself is not in
     /// the store and has to be fetched.
     pub blocklist_turned_on: bool,
+    /// The fetch source moved while the store holds the blocklist on:
+    /// the enforced list came from the old source and has to be
+    /// refetched. At startup this is also true for a stored custom
+    /// source (the engine starts on the built-in one); the caller's
+    /// condition `turned_on || (source_changed && enabled)` fetches
+    /// once, not twice.
+    pub blocklist_source_changed: bool,
 }
 
 /// Bring `engine` in line with the WAF state `store` holds: the IP
@@ -661,11 +777,41 @@ pub fn apply_waf_state(
     engine: &lorica_waf::WafEngine,
 ) -> WafStateApplied {
     let mut blocklist_turned_on = false;
+    let mut blocklist_source_changed = false;
     match store.get_global_settings() {
         Ok(settings) => {
             let blocklist = engine.ip_blocklist();
             blocklist_turned_on = settings.ip_blocklist_enabled && !blocklist.is_enabled();
+            let previous_source = blocklist.source_url();
             blocklist.set_enabled(settings.ip_blocklist_enabled);
+            // The stored source is validated on every sync as well as
+            // on write, so a source from an import, a replicated blob
+            // or an older build resolves to a usable http(s) URL. The
+            // rejected value is neither fetched nor logged.
+            let source = match validate_blocklist_source_url(&settings.ip_blocklist_url) {
+                Ok(url) => url,
+                Err(_) => {
+                    tracing::warn!(
+                        "WAF state: stored blocklist source is not a valid http(s) URL, using the built-in feed"
+                    );
+                    String::new()
+                }
+            };
+            blocklist.set_source_url(&source);
+            blocklist_source_changed = blocklist.source_url() != previous_source;
+            // A stored interval is clamped to the supported range, so
+            // every process refreshes on a cadence the loop can honour.
+            let min = lorica_config::models::GlobalSettings::IP_BLOCKLIST_REFRESH_INTERVAL_MIN_S;
+            let max = lorica_config::models::GlobalSettings::IP_BLOCKLIST_REFRESH_INTERVAL_MAX_S;
+            let interval_s = settings.ip_blocklist_refresh_interval_s.clamp(min, max);
+            if interval_s != settings.ip_blocklist_refresh_interval_s {
+                tracing::warn!(
+                    stored = settings.ip_blocklist_refresh_interval_s,
+                    clamped = interval_s,
+                    "WAF state: blocklist refresh interval outside bounds, clamped"
+                );
+            }
+            blocklist.set_refresh_interval_s(interval_s as u32);
         }
         Err(e) => tracing::warn!(error = %e, "WAF state: settings unreadable, blocklist flag kept"),
     }
@@ -698,15 +844,26 @@ pub fn apply_waf_state(
     }
     WafStateApplied {
         blocklist_turned_on,
+        blocklist_source_changed,
     }
 }
 
-/// Fetch and load the blocklist from the remote URL.
-/// Shared between the manual reload endpoint and the background task.
+/// The largest blocklist body a fetch accepts, in bytes (32 MiB).
+/// The built-in feed is ~80,000 lines, about 1.2 MB; a custom source
+/// an order of magnitude larger still fits, and a misconfigured URL
+/// answering with an endless body cannot exhaust the process.
+pub const MAX_BLOCKLIST_BYTES: usize = 32 * 1024 * 1024;
+
+/// Fetch and load the blocklist from its effective source URL.
+/// Shared between the toggle and reload endpoints and the background
+/// task. A fetch that fails, exceeds the size cap, parses to no valid
+/// IP, or is superseded by a configuration change during the network
+/// call leaves the previously loaded list and flag enforced.
 pub async fn fetch_and_load_blocklist(
     blocklist: &lorica_waf::IpBlocklist,
 ) -> Result<usize, String> {
-    let url = lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL;
+    let url = blocklist.source_url();
+    let generation = blocklist.generation();
 
     // Disable redirect following on the blocklist fetcher : the
     // blocklist URL is operator-configurable (or comes from a third-
@@ -720,8 +877,8 @@ pub async fn fetch_and_load_blocklist(
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    let response = client
-        .get(url)
+    let mut response = client
+        .get(&url)
         .send()
         .await
         .map_err(|e| format!("failed to fetch blocklist: {e}"))?;
@@ -730,12 +887,39 @@ pub async fn fetch_and_load_blocklist(
         return Err(format!("blocklist fetch returned {}", response.status()));
     }
 
-    let text = response
-        .text()
+    let cap_mib = MAX_BLOCKLIST_BYTES / (1024 * 1024);
+    if let Some(declared) = response.content_length() {
+        if declared > MAX_BLOCKLIST_BYTES as u64 {
+            return Err(format!(
+                "blocklist source declares {declared} bytes, over the {cap_mib} MiB cap"
+            ));
+        }
+    }
+    // Stream the body under the cap: a chunked response carries no
+    // Content-Length to refuse up front.
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("failed to read blocklist body: {e}"))?;
+        .map_err(|e| format!("failed to read blocklist body: {e}"))?
+    {
+        if body.len() + chunk.len() > MAX_BLOCKLIST_BYTES {
+            return Err(format!("blocklist source exceeded the {cap_mib} MiB cap"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8(body).map_err(|_| "blocklist body is not UTF-8".to_string())?;
 
-    Ok(blocklist.load_from_text(&text))
+    match blocklist.try_load_fetched_from_text(&text, generation) {
+        Ok(count) => Ok(count),
+        Err(lorica_waf::ip_blocklist::FetchedListRejected::Empty) => Err(
+            "blocklist source returned no valid IP entries; keeping the previous list".to_string(),
+        ),
+        Err(lorica_waf::ip_blocklist::FetchedListRejected::ConfigurationChanged) => Err(
+            "blocklist configuration changed during the fetch; keeping the previous list"
+                .to_string(),
+        ),
+    }
 }
 
 /// The code of a blocklist reload whose fetch failed (502): the reason
@@ -785,18 +969,29 @@ pub async fn reload_blocklist(
     Ok(json_data(serde_json::json!({
         "reloaded": true,
         "ip_count": count,
-        "source": lorica_waf::ip_blocklist::DEFAULT_BLOCKLIST_URL,
+        "source": engine.ip_blocklist().source_url(),
+        "is_custom": engine.ip_blocklist().is_custom_source(),
     })))
 }
 
+/// How often the refresh loop wakes to check whether a fetch is due.
+/// Bounds how long a changed `ip_blocklist_refresh_interval_s` takes
+/// to apply: at most one tick, not one old interval.
+const BLOCKLIST_REFRESH_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Spawn a background task that refreshes the IP blocklist periodically.
 ///
-/// Default interval: 6 hours (matching the Data-Shield update frequency).
-/// Only fetches if the blocklist is enabled. Failures are logged, never fatal.
-/// Ends when the process's shutdown begins ([`crate::shutdown`]).
+/// The interval and the source URL are read from the engine's
+/// blocklist on every tick, where the WAF state sync
+/// ([`apply_waf_state`]) puts the validated settings, so a dashboard
+/// change reaches this loop without restarting it. The shipped
+/// default is 6 hours (the built-in feed's update cadence). Only
+/// fetches if the blocklist is enabled; a failed attempt is retried
+/// after one interval, not every tick. Failures are logged, never
+/// fatal. Ends when the process's shutdown begins
+/// ([`crate::shutdown`]).
 pub fn spawn_blocklist_refresh(
     engine: std::sync::Arc<lorica_waf::WafEngine>,
-    interval: std::time::Duration,
     tracker: &tokio_util::task::TaskTracker,
 ) -> tokio::task::JoinHandle<()> {
     tracker.spawn(async move {
@@ -812,13 +1007,25 @@ pub fn spawn_blocklist_refresh(
             }
         }
 
-        while crate::shutdown::sleep(interval).await {
-            if !engine.ip_blocklist().is_enabled() {
+        let mut last_attempt = std::time::Instant::now();
+        while crate::shutdown::sleep(BLOCKLIST_REFRESH_TICK).await {
+            let blocklist = engine.ip_blocklist();
+            if !blocklist.is_enabled() {
                 tracing::debug!("IP blocklist disabled, skipping refresh");
+                // Hold the clock while disabled: the enable path
+                // (toggle or state sync) fetches at once, and the loop
+                // must not fetch a second time right behind it.
+                last_attempt = std::time::Instant::now();
                 continue;
             }
+            let interval =
+                std::time::Duration::from_secs(u64::from(blocklist.refresh_interval_s()));
+            if last_attempt.elapsed() < interval {
+                continue;
+            }
+            last_attempt = std::time::Instant::now();
 
-            match fetch_and_load_blocklist(engine.ip_blocklist()).await {
+            match fetch_and_load_blocklist(blocklist).await {
                 Ok(count) => {
                     tracing::info!(count, "IP blocklist refreshed from remote");
                 }

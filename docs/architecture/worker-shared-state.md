@@ -728,10 +728,12 @@ After the commit, the worker runs the per-process reload bundle
 (`reload::apply_per_process_reload_state`), the same one the legacy
 `ConfigReload` fallback and the supervisor's own reload run. It
 includes the WAF engine's state: the disabled built-in rules, the
-custom rules and the IP blocklist's enable flag, re-read from the
-store, with a fetch of the list itself when the flag has just turned
-on. Before v1.11.0 only the legacy fallback re-read the WAF state, so a
-reload the workers committed left their engines as they were at start.
+custom rules and the IP blocklist's enable flag, fetch source and
+refresh interval, re-read from the store, with a fetch of the list
+itself when the flag has just turned on or the source has moved while
+the blocklist is on. Before v1.11.0 only the legacy fallback re-read
+the WAF state, so a reload the workers committed left their engines as
+they were at start.
 
 Since v1.11.0 that bundle also includes the route SLA configs a worker judges requests
 against, beside the stream SLA targets: a target, latency bound or

@@ -209,6 +209,7 @@ const MIGRATIONS: &[Migration] = &[
     (79, migrate_stream_sla),
     (80, migrate_subscribe_stream_observability_alerts),
     (81, migrate_route_compression_settings),
+    (82, migrate_ip_blocklist_source),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -1956,6 +1957,19 @@ fn migrate_route_compression_settings(conn: &Connection) -> rusqlite::Result<()>
     ] {
         add_column_if_absent(conn, "routes", column, "INTEGER NOT NULL DEFAULT 6")?;
     }
+    Ok(())
+}
+
+fn migrate_ip_blocklist_source(_conn: &Connection) -> rusqlite::Result<()> {
+    // Deliberately no DDL and no row, as `migrate_downstream_idle_timeout`
+    // explains: the settings table is key/value and reads an absent
+    // `ip_blocklist_url` as the built-in feed and an absent
+    // `ip_blocklist_refresh_interval_s` as the shipped six hours. What
+    // this version is for is the schema number itself. Both settings
+    // joined the replicated settings blob, and a follower whose schema
+    // is behind the control plane's is refused at the handshake instead
+    // of being handed a blob carrying fields it cannot decode
+    // (`docs/cluster.md`, "Running a Mixed-Version Fleet").
     Ok(())
 }
 

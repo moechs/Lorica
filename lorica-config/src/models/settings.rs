@@ -130,6 +130,24 @@ pub struct GlobalSettings {
     /// Whether the IP blocklist is enabled. Persisted so it survives restarts.
     #[serde(default)]
     pub ip_blocklist_enabled: bool,
+    /// URL the IP blocklist is fetched from. Empty (the default) means
+    /// the built-in Data-Shield feed, `DEFAULT_BLOCKLIST_URL` in
+    /// `lorica_waf::ip_blocklist` (this crate does not depend on the WAF
+    /// engine; the fetcher resolves the empty form). A custom source is
+    /// a plain-text list, one IP per line, `#` comments and blank lines
+    /// ignored, the same shape the built-in feed ships. Replicated fleet
+    /// policy: every node fetches its own copy from the same source.
+    #[serde(default)]
+    pub ip_blocklist_url: String,
+    /// How often the IP blocklist is refetched, in seconds. Default
+    /// [`Self::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S`] (six hours, the
+    /// built-in feed's update cadence), bounded
+    /// [`Self::IP_BLOCKLIST_REFRESH_INTERVAL_MIN_S`] to
+    /// [`Self::IP_BLOCKLIST_REFRESH_INTERVAL_MAX_S`]. A change takes
+    /// effect within one refresh-task tick (30 s), not at the next old
+    /// interval. Replicated fleet policy.
+    #[serde(default = "default_ip_blocklist_refresh_interval_s")]
+    pub ip_blocklist_refresh_interval_s: i32,
     /// Global flood detection threshold (requests per second).
     /// When the proxy-wide RPS exceeds this value, per-IP rate limits are
     /// tightened to provide stricter protection. 0 = disabled (default).
@@ -668,6 +686,26 @@ impl GlobalSettings {
     /// rows: the HTTP access log's default.
     pub const DEFAULT_STREAM_ACCESS_LOG_RETENTION: i64 = 100_000;
 
+    /// The shipped [`GlobalSettings::ip_blocklist_refresh_interval_s`],
+    /// in seconds: six hours, the built-in Data-Shield feed's update
+    /// cadence. Kept equal to `DEFAULT_REFRESH_INTERVAL_S` in
+    /// `lorica_waf::ip_blocklist` by a cross-crate test in `lorica-api`
+    /// (the two crates do not depend on each other).
+    pub const DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S: i32 = 21_600;
+
+    /// The smallest [`GlobalSettings::ip_blocklist_refresh_interval_s`]
+    /// the API accepts, in seconds (five minutes). A floor because every
+    /// tick of the refresh loop is an outbound fetch of a whole list;
+    /// below it a mistyped number would hammer the source.
+    pub const IP_BLOCKLIST_REFRESH_INTERVAL_MIN_S: i32 = 300;
+
+    /// The largest [`GlobalSettings::ip_blocklist_refresh_interval_s`]
+    /// the API accepts, in seconds (seven days). Beyond it a feed that
+    /// rotates daily would be enforced a week stale; an operator who
+    /// wants a static list disables the refresh by leaving the interval
+    /// here and never pressing Reload Now.
+    pub const IP_BLOCKLIST_REFRESH_INTERVAL_MAX_S: i32 = 604_800;
+
     /// The smallest [`GlobalSettings::password_min_length`] the API and an
     /// import accept: the NIST SP 800-63B floor for a memorised secret.
     /// Below it the policy stops being one, and an administrator
@@ -709,6 +747,10 @@ fn default_stream_listen_socket_cap() -> u32 {
 
 fn default_stream_access_log_retention() -> i64 {
     GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION
+}
+
+fn default_ip_blocklist_refresh_interval_s() -> i32 {
+    GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
 }
 
 /// `true` since v1.7.0. See the field doc on
@@ -957,6 +999,8 @@ impl Default for GlobalSettings {
             loadtest_max_duration_s: 60,
             loadtest_max_rps: 1000,
             ip_blocklist_enabled: false,
+            ip_blocklist_url: String::new(),
+            ip_blocklist_refresh_interval_s: default_ip_blocklist_refresh_interval_s(),
             max_global_connections: 0,
             flood_threshold_rps: 0,
             flood_strict_rps: 0,

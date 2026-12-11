@@ -49,8 +49,24 @@
   );
   let rules: WafRuleSummary[] = $state([]);
   let rulesEnabled = $state(0);
-  let blocklist: BlocklistStatus = $state({ enabled: false, ip_count: 0, source: '' });
+  /** The shipped refetch interval, as the server's default (six hours). */
+  const DEFAULT_BLOCKLIST_REFRESH_S = 21600;
+  /** The server's bounds, mirrored here so a typo cannot look saved. */
+  const BLOCKLIST_REFRESH_MIN_S = 300;
+  const BLOCKLIST_REFRESH_MAX_S = 604800;
+  const BLOCKLIST_URL_MAX_LEN = 2048;
+  let blocklist: BlocklistStatus = $state({
+    enabled: false,
+    ip_count: 0,
+    source: '',
+    is_custom: false,
+    refresh_interval_s: DEFAULT_BLOCKLIST_REFRESH_S,
+  });
   let blocklistLoading = $state(false);
+  /** The source form: empty means the built-in feed, as on the server. */
+  let blocklistSourceInput = $state('');
+  let blocklistIntervalInput = $state(DEFAULT_BLOCKLIST_REFRESH_S);
+  let blocklistSettingsSaving = $state(false);
   let customRules: CustomWafRule[] = $state([]);
   /** Every category an event can carry, as `GET /waf/rules` publishes it. */
   let eventCategories: string[] = $state([]);
@@ -214,6 +230,7 @@
 
     if (blRes.data) {
       blocklist = blRes.data;
+      syncBlocklistInputs();
     }
 
     if (crRes.data) {
@@ -397,13 +414,118 @@
       return;
     }
     if (res.data) {
-      blocklist = { ...blocklist, enabled: res.data.enabled, ip_count: res.data.ip_count };
+      const { enabled, ip_count, source, is_custom, refresh_interval_s } = res.data;
+      blocklist = { enabled, ip_count, source, is_custom, refresh_interval_s };
+      syncBlocklistInputs();
       // Turning it on fetches the list on the server; a fetch that
-      // failed leaves it on and empty, which the operator must know.
+      // failed keeps the previous list, which the operator must know.
       if (res.data.load_error) {
         showToast(`Blocklist enabled, but the list could not be loaded: ${res.data.load_error}`, 'warning', 8000);
       } else {
         showToast(`Blocklist ${newState ? 'enabled' : 'disabled'}`, 'success');
+      }
+    }
+  }
+
+  /** Bring the source form back to what the server holds. */
+  function syncBlocklistInputs() {
+    blocklistSourceInput = blocklist.is_custom ? blocklist.source : '';
+    blocklistIntervalInput = blocklist.refresh_interval_s;
+  }
+
+  /** The refresh interval as the card's sentence reads it. */
+  function formatRefreshInterval(s: number): string {
+    if (s >= 3600 && s % 3600 === 0) {
+      const h = s / 3600;
+      return `${h} hour${h === 1 ? '' : 's'}`;
+    }
+    if (s >= 60 && s % 60 === 0) {
+      const m = s / 60;
+      return `${m} minute${m === 1 ? '' : 's'}`;
+    }
+    return `${s} seconds`;
+  }
+
+  /** Mirror the server's source check before sending a write. */
+  function validBlocklistSourceUrl(raw: string): boolean {
+    if (!raw) return true; // the empty form resets to the built-in feed
+    if (raw.length > BLOCKLIST_URL_MAX_LEN) return false;
+    try {
+      const url = new URL(raw);
+      return (
+        (url.protocol === 'http:' || url.protocol === 'https:') &&
+        !url.username &&
+        !url.password
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async function saveBlocklistSettings() {
+    const sourceUrl = blocklistSourceInput.trim();
+    const intervalS = blocklistIntervalInput;
+    // The card checks the same bounds as the API, so a save reports
+    // success only when the source and interval are both applied.
+    if (!validBlocklistSourceUrl(sourceUrl)) {
+      showToast(
+        'Blocklist settings not saved: source URL must be an http(s) URL without credentials, at most 2048 characters',
+        'error',
+      );
+      return;
+    }
+    if (
+      !Number.isInteger(intervalS) ||
+      intervalS < BLOCKLIST_REFRESH_MIN_S ||
+      intervalS > BLOCKLIST_REFRESH_MAX_S
+    ) {
+      showToast(
+        `Blocklist settings not saved: refresh interval must be in ${BLOCKLIST_REFRESH_MIN_S}..${BLOCKLIST_REFRESH_MAX_S} seconds`,
+        'error',
+      );
+      return;
+    }
+    blocklistSettingsSaving = true;
+    const res = await api.toggleBlocklist(blocklist.enabled, {
+      sourceUrl,
+      refreshIntervalS: intervalS,
+    });
+    blocklistSettingsSaving = false;
+    if (res.error) {
+      showToast(`Blocklist settings not saved: ${res.error.message}`, 'error');
+      return;
+    }
+    if (res.data) {
+      const { enabled, ip_count, source, is_custom, refresh_interval_s } = res.data;
+      blocklist = { enabled, ip_count, source, is_custom, refresh_interval_s };
+      syncBlocklistInputs();
+      if (res.data.load_error) {
+        showToast(`Settings saved, but the list could not be loaded: ${res.data.load_error}`, 'warning', 8000);
+      } else {
+        showToast('Blocklist settings saved', 'success');
+      }
+    }
+  }
+
+  async function resetBlocklistSettings() {
+    blocklistSettingsSaving = true;
+    const res = await api.toggleBlocklist(blocklist.enabled, {
+      sourceUrl: '',
+      refreshIntervalS: DEFAULT_BLOCKLIST_REFRESH_S,
+    });
+    blocklistSettingsSaving = false;
+    if (res.error) {
+      showToast(`Blocklist not reset: ${res.error.message}`, 'error');
+      return;
+    }
+    if (res.data) {
+      const { enabled, ip_count, source, is_custom, refresh_interval_s } = res.data;
+      blocklist = { enabled, ip_count, source, is_custom, refresh_interval_s };
+      syncBlocklistInputs();
+      if (res.data.load_error) {
+        showToast(`Reset saved, but the list could not be loaded: ${res.data.load_error}`, 'warning', 8000);
+      } else {
+        showToast('Blocklist reset to the built-in feed', 'success');
       }
     }
   }
@@ -459,7 +581,7 @@
     const res = await api.reloadBlocklist();
     blocklistLoading = false;
     if (res.data) {
-      blocklist = { ...blocklist, ip_count: res.data.ip_count };
+      blocklist = { ...blocklist, ip_count: res.data.ip_count, source: res.data.source, is_custom: res.data.is_custom };
       showToast('Blocklist reloaded', 'success');
     } else if (res.error) {
       showToast(`Blocklist not reloaded: ${res.error.message}`, 'error');
@@ -881,7 +1003,7 @@
         <div class="blocklist-header">
           <div>
             <h3>IPv4 Blocklist</h3>
-            <p class="text-muted">Blocks known malicious IP addresses from accessing the proxy. Sourced from Data-Shield and refreshed every 6 hours.</p>
+            <p class="text-muted">Blocks known malicious IP addresses from accessing the proxy. Sourced from {blocklist.is_custom ? 'a custom feed' : 'Data-Shield'} and refreshed every {formatRefreshInterval(blocklist.refresh_interval_s)}.</p>
           </div>
           <label class="toggle">
             <input type="checkbox" checked={blocklist.enabled} disabled={!$canWrite || blocklistLoading} aria-label="IP blocklist enabled" onchange={(e) => toggleBlocklist(e.currentTarget)} />
@@ -906,8 +1028,49 @@
         </div>
 
         {#if $canWrite}
+          <div class="blocklist-settings">
+            <label for="blocklist-source-url">Source URL</label>
+            <input
+              id="blocklist-source-url"
+              type="text"
+              class="mono"
+              placeholder="Empty = built-in Data-Shield feed"
+              bind:value={blocklistSourceInput}
+              disabled={blocklistLoading || blocklistSettingsSaving}
+            />
+            <span class="hint">Plain text, one IP per line (IPv4 and IPv6), # comments ignored. http or https; an internal mirror is allowed. The fetch follows no redirects.</span>
+            <label for="blocklist-refresh-interval">Refresh interval (seconds)</label>
+            <input
+              id="blocklist-refresh-interval"
+              type="number"
+              min="300"
+              max="604800"
+              step="60"
+              bind:value={blocklistIntervalInput}
+              disabled={blocklistLoading || blocklistSettingsSaving}
+            />
+            <span class="hint">300 (5 minutes) to 604800 (7 days); default 21600 (6 hours). A change applies within 30 seconds.</span>
+          </div>
           <div class="blocklist-actions">
-            <button class="btn btn-secondary" onclick={reloadBlocklist} disabled={blocklistLoading || !blocklist.enabled}>
+            <button
+              class="btn btn-primary btn-sm"
+              onclick={saveBlocklistSettings}
+              disabled={blocklistLoading || blocklistSettingsSaving}
+            >
+              {blocklistSettingsSaving ? 'Saving...' : 'Save Source & Interval'}
+            </button>
+            <button
+              class="btn btn-secondary btn-sm"
+              onclick={resetBlocklistSettings}
+              disabled={blocklistLoading || blocklistSettingsSaving || (!blocklist.is_custom && blocklist.refresh_interval_s === DEFAULT_BLOCKLIST_REFRESH_S)}
+            >
+              Reset to Built-in
+            </button>
+            <button
+              class="btn btn-secondary btn-sm"
+              onclick={reloadBlocklist}
+              disabled={blocklistLoading || blocklistSettingsSaving || !blocklist.enabled}
+            >
               {blocklistLoading ? 'Reloading...' : 'Reload Now'}
             </button>
           </div>
@@ -1561,7 +1724,40 @@
 
   .blocklist-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--space-3);
+  }
+
+  .blocklist-settings {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-bottom: var(--space-4);
+  }
+
+  .blocklist-settings label {
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--color-text-muted);
+  }
+
+  .blocklist-settings input {
+    padding: var(--space-1) var(--space-3);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    background: var(--color-bg-input);
+    color: var(--color-text);
+    font-size: var(--text-md);
+  }
+
+  .blocklist-settings input[type='number'] {
+    width: 10rem;
+  }
+
+  .blocklist-settings .hint {
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+    margin-bottom: var(--space-2);
   }
 
   /* Custom rules */

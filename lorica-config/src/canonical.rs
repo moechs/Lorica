@@ -144,6 +144,10 @@ fn default_stream_access_log_retention() -> i64 {
     GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION
 }
 
+fn default_ip_blocklist_refresh_interval_s() -> i32 {
+    GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
+}
+
 /// One WAF custom rule in canonical form. The store keeps these as
 /// bare tuples; the blob needs a named, strict shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -298,6 +302,19 @@ pub struct CanonicalGlobalSettings {
     pub loadtest_max_rps: i32,
     /// Whether the global IP blocklist is enforced.
     pub ip_blocklist_enabled: bool,
+    /// URL the IP blocklist is fetched from; empty = the built-in
+    /// Data-Shield feed. Added after 1.11.1 with a serde default of the
+    /// empty form, so a follower upgraded first reads a 1.11.1 control
+    /// plane's blob as the built-in source, which is what that control
+    /// plane enforces. The other direction is refused at the handshake
+    /// by schema version (migration 82) before any blob is sent, on the
+    /// reasoning `downstream_idle_timeout_s` gives.
+    #[serde(default)]
+    pub ip_blocklist_url: String,
+    /// Blocklist refetch interval (s). Same compatibility argument as
+    /// `ip_blocklist_url`; the default is the shipped six hours.
+    #[serde(default = "default_ip_blocklist_refresh_interval_s")]
+    pub ip_blocklist_refresh_interval_s: i32,
     /// Global concurrent-connection cap (0 = unlimited).
     pub max_global_connections: i32,
     /// Adaptive flood-defence trigger (proxy-wide rps, 0 = off).
@@ -398,6 +415,8 @@ impl From<&GlobalSettings> for CanonicalGlobalSettings {
             loadtest_max_duration_s: s.loadtest_max_duration_s,
             loadtest_max_rps: s.loadtest_max_rps,
             ip_blocklist_enabled: s.ip_blocklist_enabled,
+            ip_blocklist_url: s.ip_blocklist_url.clone(),
+            ip_blocklist_refresh_interval_s: s.ip_blocklist_refresh_interval_s,
             max_global_connections: s.max_global_connections,
             flood_threshold_rps: s.flood_threshold_rps,
             flood_strict_rps: s.flood_strict_rps,
@@ -453,6 +472,8 @@ impl CanonicalGlobalSettings {
         settings.loadtest_max_duration_s = self.loadtest_max_duration_s;
         settings.loadtest_max_rps = self.loadtest_max_rps;
         settings.ip_blocklist_enabled = self.ip_blocklist_enabled;
+        settings.ip_blocklist_url = self.ip_blocklist_url.clone();
+        settings.ip_blocklist_refresh_interval_s = self.ip_blocklist_refresh_interval_s;
         settings.max_global_connections = self.max_global_connections;
         settings.flood_threshold_rps = self.flood_threshold_rps;
         settings.flood_strict_rps = self.flood_strict_rps;
@@ -1874,6 +1895,35 @@ mod tests {
         );
     }
 
+    /// A version-3 blob written before the custom blocklist source
+    /// carries neither field; it decodes to the built-in feed and the
+    /// shipped six-hour cadence, which is what the writing node
+    /// enforced. The upgrade order (followers first) depends on this.
+    #[test]
+    fn a_blob_without_the_blocklist_source_settings_decodes_to_their_defaults() {
+        const BLOCKLIST_SOURCE_SETTINGS: [&str; 2] =
+            ["ip_blocklist_url", "ip_blocklist_refresh_interval_s"];
+        let mut cfg = fleet_config();
+        cfg.global.ip_blocklist_url = "http://mirror.internal/list.txt".to_string();
+        cfg.global.ip_blocklist_refresh_interval_s = 3600;
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        let global = root["global"]
+            .as_object_mut()
+            .expect("test setup: global is an object");
+        for field in BLOCKLIST_SOURCE_SETTINGS {
+            assert!(global.remove(field).is_some(), "{field} is on the wire");
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a blob without them still decodes");
+        assert!(decoded.global.ip_blocklist_url.is_empty());
+        assert_eq!(
+            decoded.global.ip_blocklist_refresh_interval_s,
+            GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
+        );
+    }
+
     /// A version-3 blob written before Story 12.3 carries none of the
     /// stream engine settings nor the backup flag; it decodes to their
     /// defaults, as a stream built by `Stream::new` holds them.
@@ -2289,8 +2339,24 @@ mod tests {
     /// 81) at the handshake. A blob without them decodes to routes
     /// compressing as before. Pinned by
     /// `route_compression_settings_ride_the_blob_and_decode_to_their_defaults_when_absent`.
+    ///
+    /// The custom blocklist source (post-1.11.1) moved it again:
+    /// `CanonicalGlobalSettings` gained `ip_blocklist_url` (empty = the
+    /// built-in Data-Shield feed) and `ip_blocklist_refresh_interval_s`
+    /// (the shipped six hours), each with a serde default equal to the
+    /// model's. No version step, on the 1.9.0 `downstream_idle_timeout_s`
+    /// argument rather than Story 12.3's: released 1.11.x blobs ARE
+    /// stamped 3, and a follower upgraded first must still decode its
+    /// 1.11.1 control plane's blob — both fields default into exactly
+    /// the behaviour that control plane enforces, so accepting the old
+    /// shape is correct, where refusing it would halt replication
+    /// fleet-wide for the rollout window. The other direction, a 1.11.1
+    /// follower handed the new shape, is refused at the handshake by
+    /// schema version (migration 82) before any blob is sent, so the
+    /// strict decoder never meets an unknown field. Pinned by
+    /// `a_blob_without_the_blocklist_source_settings_decodes_to_their_defaults`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "b6b0b57c6fda14d09f27860a2bbc08d21115d6f1fa151245c195fa342f93666d";
+        "0a023053f1a9b62a377739f30bbe5d28324278884f9db183e361a93830f10b77";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -3261,6 +3327,8 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             loadtest_max_rps: _,
             max_global_connections: _,
             ip_blocklist_enabled: _,
+            ip_blocklist_url: _,
+            ip_blocklist_refresh_interval_s: _,
             flood_threshold_rps: _,
             flood_strict_rps: _,
             header_timeout_s: _,
