@@ -4,11 +4,21 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: 'Upstream release tag to build (e.g. v1.2.3)'
+        description: 'Upstream baseline tag (e.g. v1.2.3); also the source when source_ref is empty'
         required: true
         type: string
+      source_ref:
+        description: 'Optional source ref in this repository; empty builds the upstream baseline tag'
+        required: false
+        type: string
+        default: ''
+      tag_suffix:
+        description: 'Suffix appended to the baseline version when source_ref is set (e.g. blocklist-source-6f6ed65)'
+        required: false
+        type: string
+        default: ''
       update_latest:
-        description: 'Also update latest and major.minor tags'
+        description: 'Also update latest and major.minor tags (ignored for source_ref builds)'
         required: false
         type: boolean
         default: false
@@ -20,11 +30,21 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Upstream release tag to build, e.g. 1.2.3 or v1.2.3 (pre-release: v1.2.3-rc1)'
+        description: 'Upstream baseline tag, e.g. 1.2.3 or v1.2.3 (pre-release: v1.2.3-rc1)'
         required: true
         type: string
+      source_ref:
+        description: 'Optional source ref in this repository, e.g. feat/custom-blocklist-source; empty builds the upstream baseline tag'
+        required: false
+        type: string
+        default: ''
+      tag_suffix:
+        description: 'Required with source_ref; appended to the baseline version (e.g. blocklist-source-6f6ed65)'
+        required: false
+        type: string
+        default: ''
       update_latest:
-        description: 'Also update latest and major.minor tags (ignored for pre-releases and non-latest versions)'
+        description: 'Also update latest and major.minor tags (ignored for pre-releases, non-latest versions and source_ref builds)'
         required: false
         type: boolean
         default: false
@@ -38,7 +58,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: 'docker-publish-${{ inputs.tag }}'
+  group: "docker-publish-${{ inputs.tag }}-${{ inputs.source_ref || 'upstream' }}-${{ inputs.tag_suffix || 'stable' }}"
   cancel-in-progress: false
 
 env:
@@ -54,6 +74,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      source_ref: ${{ steps.version.outputs.source_ref }}
       major_minor: ${{ steps.version.outputs.major_minor }}
       floating: ${{ steps.version.outputs.floating }}
     steps:
@@ -62,6 +83,8 @@ jobs:
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_TAG_SUFFIX: ${{ inputs.tag_suffix }}
           INPUT_UPDATE_LATEST: ${{ inputs.update_latest }}
         run: |
           set -euo pipefail
@@ -69,43 +92,73 @@ jobs:
 
           # Accept both 1.2.3 and v1.2.3; normalize to the v-prefixed upstream tag format
           tag="v${INPUT_TAG#v}"
-          version="${tag#v}"
+          base_version="${tag#v}"
+          version="$base_version"
 
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::invalid version '$INPUT_TAG' (expected e.g. 1.2.3, v1.2.3 or v1.2.3-rc1)" >&2
+          if ! [[ "$base_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid baseline version '$INPUT_TAG' (expected e.g. 1.2.3, v1.2.3 or v1.2.3-rc1)" >&2
             exit 1
           fi
 
           git ls-remote --exit-code --tags "$upstream_url" "refs/tags/${tag}" > /dev/null \
-            || { echo "::error::tag ${tag} does not exist in ${UPSTREAM_REPO}" >&2; exit 1; }
+            || { echo "::error::baseline tag ${tag} does not exist in ${UPSTREAM_REPO}" >&2; exit 1; }
 
-          major_minor="$(cut -d. -f1-2 <<< "$version")"
+          major_minor="$(cut -d. -f1-2 <<< "$base_version")"
 
-          # Pre-releases never move latest / major.minor;
-          # Skip non-latest stable releases to avoid rolling latest back
-          floating=false
-          if [[ "$version" != *-* && "$INPUT_UPDATE_LATEST" == "true" ]]; then
-            latest_stable="$(
-              git ls-remote --tags "$upstream_url" \
-                | grep -v '\^{}' \
-                | sed 's#.*refs/tags/##' \
-                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-                | LC_ALL=C sort -V | tail -1
-            )"
-            if [[ "$latest_stable" == "$tag" ]]; then
-              floating=true
-            else
-              echo "::warning::${tag} is not the newest upstream stable release (${latest_stable}); latest and ${major_minor} will not be updated"
+          source_ref="${INPUT_SOURCE_REF}"
+          if [[ -n "$source_ref" ]]; then
+            # Validate before using it in actions/checkout ref.
+            if [[ ! "$source_ref" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ ]] \
+              || [[ "$source_ref" == *'..'* || "$source_ref" == *'//'* || "$source_ref" == *'@{'* ]]; then
+              echo "::error::invalid source_ref '$source_ref'" >&2
+              exit 1
+            fi
+
+            suffix="${INPUT_TAG_SUFFIX#-}"
+            if [[ -z "$suffix" ]]; then
+              echo "::error::tag_suffix is required when source_ref is set" >&2
+              exit 1
+            fi
+            if [[ ! "$suffix" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+              echo "::error::invalid tag_suffix '$suffix'" >&2
+              exit 1
+            fi
+            if (( ${#suffix} > 100 )); then
+              echo "::error::tag_suffix is too long (max 100 characters)" >&2
+              exit 1
+            fi
+
+            version="${base_version}-${suffix}"
+            # Custom source builds never move latest or major.minor tags.
+            floating=false
+          else
+            # Pre-releases never move latest / major.minor;
+            # Skip non-latest stable releases to avoid rolling latest back
+            floating=false
+            if [[ "$base_version" != *-* && "$INPUT_UPDATE_LATEST" == "true" ]]; then
+              latest_stable="$(
+                git ls-remote --tags "$upstream_url" \
+                  | grep -v '\^{}' \
+                  | sed 's#.*refs/tags/##' \
+                  | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                  | LC_ALL=C sort -V | tail -1
+              )"
+              if [[ "$latest_stable" == "$tag" ]]; then
+                floating=true
+              else
+                echo "::warning::${tag} is not the newest upstream stable release (${latest_stable}); latest and ${major_minor} will not be updated"
+              fi
             fi
           fi
 
           {
             echo "tag=$tag"
             echo "version=$version"
+            echo "source_ref=$source_ref"
             echo "major_minor=$major_minor"
             echo "floating=$floating"
           } >> "$GITHUB_OUTPUT"
-          echo "Building tag=$tag version=$version floating=$floating"
+          echo "Building tag=$tag version=$version source_ref=${source_ref:-<upstream>} floating=$floating"
 
       - name: Resolve image name
         env:
@@ -160,14 +213,28 @@ jobs:
       # This repository (main): provides patches (and optional overlay)
       - uses: actions/checkout@v7
         with:
+          repository: '${{ github.repository }}'
+          ref: main
           path: ci
           persist-credentials: false
 
-      # Upstream source: check out the tag directly, without merge/rebase
-      - uses: actions/checkout@v7
+      # Upstream source: check out the baseline tag directly, without merge/rebase
+      - name: Checkout upstream source
+        if: needs.prepare.outputs.source_ref == ''
+        uses: actions/checkout@v7
         with:
           repository: '${{ env.UPSTREAM_REPO }}'
           ref: 'refs/tags/${{ needs.prepare.outputs.tag }}'
+          path: src
+          persist-credentials: false
+
+      # Custom source: ref was validated in prepare before being used here
+      - name: Checkout custom source
+        if: needs.prepare.outputs.source_ref != ''
+        uses: actions/checkout@v7
+        with:
+          repository: '${{ github.repository }}'
+          ref: '${{ needs.prepare.outputs.source_ref }}'
           path: src
           persist-credentials: false
 
@@ -368,9 +435,11 @@ jobs:
             jq -r '.tags[] | "- `" + . + "`"' <<< "${DOCKER_METADATA_OUTPUT_JSON}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Only record the baseline after a successful build; failures are retried automatically the next day
+  # Only record the baseline after an upstream build; custom source_ref builds
+  # must not advance the marker tags used by sync-upstream.yml.
   mark:
     name: Record built tag
+    if: needs.prepare.outputs.source_ref == ''
     needs: [prepare, merge]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
